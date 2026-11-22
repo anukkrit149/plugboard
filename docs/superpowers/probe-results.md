@@ -1,6 +1,6 @@
 # wa-mcp platform probe results
 
-All four probes are built and compile. None has been run against a real prompt, notification, or Claude Code session yet. The controller runs each with the owner present and replaces `PENDING` with `PASS` or `FAIL` plus what the owner saw.
+All four mechanisms were tested with the owner present on 2026-11-23. All pass, with one implementation change: notifications must use `/usr/bin/osascript`, because `mac-notification-sys` reported success without showing anything.
 
 Root: `/Users/anukkrit/Desktop/Codes/personal/whatsapp-browser`
 
@@ -54,7 +54,7 @@ Notification, `~/Library/LaunchAgents/com.wa-mcp.probe-notify.plist`:
 </plist>
 ```
 
-## 1. Touch ID prompt from a launchd agent: PENDING
+## 1. Touch ID prompt from a launchd agent: PASS
 
 Write the plists first (heredoc text per the blocks above), e.g.:
 
@@ -83,9 +83,9 @@ launchctl bootout gui/$UID_/com.wa-mcp.probe-touchid
 rm ~/Library/LaunchAgents/com.wa-mcp.probe-touchid.plist /tmp/wa-mcp-touchid.log /tmp/wa-mcp-touchid.err
 ```
 
-Result: PENDING
+Result: PASS. The owner saw the prompt. Three authenticated runs logged `approved`, and a canceled run logged `denied`.
 
-## 2. Notification from the unbundled binary, terminal and launchd: PENDING
+## 2. Notification from the unbundled binary, terminal and launchd: PASS WITH CHANGE
 
 Write the notify plist to `~/Library/LaunchAgents/com.wa-mcp.probe-notify.plist` from the block above before step b.
 
@@ -105,9 +105,15 @@ launchctl bootout gui/$UID_/com.wa-mcp.probe-notify
 rm ~/Library/LaunchAgents/com.wa-mcp.probe-notify.plist /tmp/wa-mcp-notify.out /tmp/wa-mcp-notify.err
 ```
 
-Result: PENDING (terminal: PENDING, launchd: PENDING)
+Result: `mac-notification-sys` FAILED from both contexts. It reported `sent`, but the owner saw nothing.
 
-## 3. Channel notification reaches Claude Code: PENDING
+`/usr/bin/osascript` PASSED from a terminal and from a LaunchAgent, and the owner saw both. The daemon must use this form, passing values only as arguments:
+
+```sh
+/usr/bin/osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "<title>" "<body>"
+```
+
+## 3. Channel notification reaches Claude Code: PASS
 
 Expected: in the interactive session, Claude responds to the `<channel>` event within about 5 seconds of startup.
 
@@ -118,9 +124,9 @@ claude mcp add --scope local wa-probe -e WA_MCP_GRANT=probe-token -- \
 claude --dangerously-load-development-channels server:wa-probe
 ```
 
-Result: PENDING (handshake note: the probe was smoke-tested over raw stdio with protocol versions 2025-06-18, 2025-11-25 and 2026-07-28; on_initialized fired and the notification was emitted each time, so a FAIL here is Claude Code behaviour, not the probe.)
+Result: PASS. The owner confirmed the interactive Claude Code session reacted to the channel event. The probe also emitted the notification over raw stdio with protocol versions 2025-06-18, 2025-11-25, and 2026-07-28.
 
-## 4. `local` scope keeps the grant out of the project tree: PENDING
+## 4. `local` scope keeps the grant out of the project tree: PASS
 
 Expected: the grep finds nothing.
 
@@ -133,4 +139,4 @@ claude mcp remove --scope local wa-probe
 
 Note: `docs/` (this file and the plan) contain the literal string `probe-token`, so the grep excludes it. The brief's bare `grep -r probe-token .` would always match there and give a false FAIL.
 
-Result: PENDING
+Result: PASS. The grep found no matches. Claude Code stored the local-scope entry in the user-level `~/.claude.json`, outside the repository.
