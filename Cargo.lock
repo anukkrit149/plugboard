@@ -2365,7 +2365,9 @@ dependencies = [
 name = "wa-domain"
 version = "0.1.0"
 dependencies = [
+ "schemars",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
