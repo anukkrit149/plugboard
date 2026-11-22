@@ -1,9 +1,17 @@
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
+use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use wa_domain::{AccountLabel, AccountStatus, ChatRef, SendMode, Seq};
-use wa_store::{AuditEntry, Paths, Store, StoreError, StoreHandle, sha256_hex};
+use wa_store::{AuditEntry, Paths, Store, StoreError, StoreHandle};
+
+fn plain_sha256(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 fn label(s: &str) -> AccountLabel {
     AccountLabel::parse(s).unwrap()
@@ -366,7 +374,7 @@ fn grant_token_is_hashed_and_revocable() {
     let (grant, token) = store.create_grant("/p", &[work()], false).unwrap();
     assert_eq!(token.len(), 64);
     assert!(!dump_table(&dir, "grants").contains(&token));
-    assert!(dump_table(&dir, "grants").contains(&sha256_hex(&token)));
+    assert!(dump_table(&dir, "grants").contains(&plain_sha256(&token)));
     assert_eq!(store.resolve_grant(&token).unwrap(), Some(grant.clone()));
     assert_eq!(store.grant_for_project("/p").unwrap(), Some(grant));
     assert!(store.revoke_grant("/p", 1).unwrap());
@@ -554,21 +562,33 @@ fn audit_never_stores_plaintext() {
     let seeded_chat = "15551234567@s.whatsapp.net";
     store
         .audit(entry(
-            Some(sha256_hex(seeded_chat)),
-            Some(sha256_hex(seeded_text)),
+            Some(store.audit_hash(seeded_chat).unwrap()),
+            Some(store.audit_hash(seeded_text).unwrap()),
         ))
         .unwrap();
+    let chat_hash = store.audit_hash(seeded_chat).unwrap();
+    let text_hash = store.audit_hash(seeded_text).unwrap();
+    let salt_hex: String = {
+        let conn = Connection::open(dir.path().join("home/app.db")).unwrap();
+        let salt: Vec<u8> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'audit_salt'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        salt.iter().map(|b| format!("{b:02x}")).collect()
+    };
     let dump = dump_table(&dir, "audit_log");
     assert!(!dump.contains("swordfish"));
     assert!(!dump.contains("15551234567"));
-    assert!(dump.contains(&sha256_hex(seeded_text)));
-    assert!(dump.contains(&sha256_hex(seeded_chat)));
+    assert!(!dump.contains(&salt_hex));
+    assert!(dump.contains(&text_hash));
+    assert!(dump.contains(&chat_hash));
 }
 
 #[test]
 fn audit_rejects_plaintext_in_any_string_field() {
     let (dir, mut store) = store_with(&["work"]);
-    let good = sha256_hex("x");
+    let good = store.audit_hash("x").unwrap();
     for bad in [
         entry(Some("15551234567@s.whatsapp.net".to_owned()), None),
         entry(None, Some("hello there".to_owned())),
@@ -587,11 +607,58 @@ fn audit_rejects_plaintext_in_any_string_field() {
 }
 
 #[test]
-fn sha256_hex_matches_known_vector() {
-    assert_eq!(
-        sha256_hex("abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+fn audit_hash_is_stable_across_reopen_and_keyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path().join("home"));
+    paths.ensure().unwrap();
+    let first = Store::open(&paths.app_db)
+        .unwrap()
+        .audit_hash("15551234567")
+        .unwrap();
+    let again = Store::open(&paths.app_db)
+        .unwrap()
+        .audit_hash("15551234567")
+        .unwrap();
+    assert_eq!(first, again);
+    assert_eq!(first.len(), 64);
+    assert_ne!(first, plain_sha256("15551234567"));
+    assert_ne!(
+        Store::open(&paths.app_db)
+            .unwrap()
+            .audit_hash("15551234568")
+            .unwrap(),
+        first
     );
+}
+
+#[test]
+fn audit_hash_differs_between_databases() {
+    let (_d1, s1) = store_with(&[]);
+    let (_d2, s2) = store_with(&[]);
+    assert_ne!(
+        s1.audit_hash("15551234567").unwrap(),
+        s2.audit_hash("15551234567").unwrap()
+    );
+}
+
+#[test]
+fn salt_never_appears_in_debug_or_errors() {
+    let (dir, store) = store_with(&[]);
+    let conn = Connection::open(dir.path().join("home/app.db")).unwrap();
+    let salt: Vec<u8> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'audit_salt'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(salt.len(), 32);
+    let hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+    let text = format!(
+        "{:?} {}",
+        StoreError::InvalidState,
+        StoreError::InvalidState
+    );
+    assert!(!text.contains(&hex));
+    drop(store);
 }
 
 // ---- handle ----

@@ -5,9 +5,9 @@ use rusqlite::params;
 use sha2::{Digest, Sha256};
 use wa_domain::AccountLabel;
 
-/// Lowercase hex SHA-256 of `value`. Callers hash chat identifiers and message
-/// text with this before building an `AuditEntry`.
-pub fn sha256_hex(value: &str) -> String {
+/// Lowercase hex SHA-256 of `value`. Crate-internal: used for grant tokens,
+/// which are high-entropy. Audit hashes must go through `Store::audit_hash`.
+pub(crate) fn sha256_hex(value: &str) -> String {
     Sha256::digest(value.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -40,6 +40,20 @@ fn is_token(s: &str) -> bool {
 }
 
 impl Store {
+    /// Keyed hash for audit fields: lowercase hex SHA-256 over
+    /// `install salt || value`. Stable for one database, different across
+    /// databases, so a phone number cannot be recovered by plain enumeration.
+    pub fn audit_hash(&self, value: &str) -> Result<String, StoreError> {
+        let mut hasher = Sha256::new();
+        hasher.update(self.audit_salt);
+        hasher.update(value.as_bytes());
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+
     /// Rejects anything that is not a hash or a short machine token, so
     /// plaintext cannot slip into the log through the string fields.
     pub fn audit(&mut self, entry: AuditEntry) -> Result<(), StoreError> {

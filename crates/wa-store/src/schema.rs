@@ -13,6 +13,8 @@ const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
 /// The `app.db` handle. Single-writer: wrap it in a `StoreHandle` to share it.
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Per-install key for audit hashes. Never printed or logged.
+    pub(crate) audit_salt: [u8; 32],
 }
 
 impl Store {
@@ -33,8 +35,12 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         apply_pragmas(&conn)?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            audit_salt: [0; 32],
+        };
         store.migrate()?;
+        store.audit_salt = store.load_or_create_salt()?;
         for suffix in ["-wal", "-shm"] {
             let mut side = path.as_os_str().to_owned();
             side.push(suffix);
@@ -44,6 +50,23 @@ impl Store {
             }
         }
         Ok(store)
+    }
+
+    fn load_or_create_salt(&self) -> Result<[u8; 32], StoreError> {
+        let mut fresh = [0u8; 32];
+        getrandom::fill(&mut fresh)
+            .map_err(|_| StoreError::Io("no system randomness".to_owned()))?;
+        // First writer wins; later opens read the stored value.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('audit_salt', ?1)",
+            [fresh.as_slice()],
+        )?;
+        let stored: Vec<u8> =
+            self.conn
+                .query_row("SELECT value FROM meta WHERE key = 'audit_salt'", [], |r| {
+                    r.get(0)
+                })?;
+        stored.try_into().map_err(|_| StoreError::InvalidState)
     }
 
     fn migrate(&mut self) -> Result<(), StoreError> {

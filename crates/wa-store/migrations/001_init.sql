@@ -1,5 +1,11 @@
 -- 001_init: every app.db table. Later migrations only append.
 
+-- Per-install secrets and settings. `audit_salt` keys audit hashes.
+CREATE TABLE meta (
+    key    TEXT PRIMARY KEY,
+    value  BLOB NOT NULL
+) STRICT;
+
 CREATE TABLE accounts (
     label             TEXT PRIMARY KEY,
     phone             TEXT,

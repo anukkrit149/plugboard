@@ -1,7 +1,8 @@
 //! Project grants. Tokens are 32 random bytes, hex-encoded, and only their
 //! SHA-256 is stored.
 
-use crate::{Store, StoreError, sha256_hex};
+use crate::audit::sha256_hex;
+use crate::{Store, StoreError};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use wa_domain::{AccountLabel, Grant};
 

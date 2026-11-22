@@ -12,7 +12,7 @@ mod policy;
 mod schema;
 
 pub use accounts::AccountRow;
-pub use audit::{AuditEntry, sha256_hex};
+pub use audit::AuditEntry;
 pub use handle::StoreHandle;
 pub use paths::Paths;
 pub use schema::Store;
