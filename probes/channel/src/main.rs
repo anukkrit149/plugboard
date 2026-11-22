@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rmcp::{
+    RoleServer, ServerHandler, ServiceExt,
     handler::server::router::tool::ToolRouter,
     model::{CustomNotification, ServerCapabilities, ServerConfig, ServerNotification},
     service::NotificationContext,
-    tool, tool_handler, tool_router, RoleServer, ServerHandler, ServiceExt,
+    tool, tool_handler, tool_router,
 };
 use serde_json::json;
 

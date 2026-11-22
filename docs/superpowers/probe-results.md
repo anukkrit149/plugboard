@@ -126,7 +126,7 @@ Expected: the grep finds nothing.
 
 ```sh
 cd /Users/anukkrit/Desktop/Codes/personal/whatsapp-browser
-grep -r probe-token . --exclude-dir=target --exclude-dir=.git --exclude-dir=docs
+grep -r probe-token . --exclude-dir=target --exclude-dir=.git --exclude-dir=docs --exclude-dir=.superpowers
 # cleanup (after probes 3 and 4)
 claude mcp remove --scope local wa-probe
 ```

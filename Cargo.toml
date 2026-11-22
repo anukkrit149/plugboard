@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/wa-domain",
     "crates/wa-session",
@@ -12,7 +12,7 @@ exclude = ["probes"]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [workspace.dependencies]
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c" }
@@ -32,6 +32,7 @@ getrandom = "0.4"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+objc2 = "0.6"
 objc2-local-authentication = "0.3.2"
 objc2-foundation = "0.3.2"
 block2 = "0.6.2"
