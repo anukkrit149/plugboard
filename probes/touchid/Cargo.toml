@@ -1,0 +1,13 @@
+[package]
+name = "probe-touchid"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+objc2-local-authentication = "0.3.2"
+objc2-foundation = "0.3.2"
+block2 = "0.6.2"
+objc2 = "0.6"
+
+[workspace]

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wa-domain",
+    "crates/wa-session",
+    "crates/wa-store",
+    "crates/wa-ipc",
+    "crates/wa-daemon",
+    "crates/wa-mcp",
+]
+exclude = ["probes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c" }
+rmcp = { version = "=3.11.0", features = ["server", "macros", "schemars", "transport-io"] }
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+qrcode = { version = "0.14", default-features = false }
+sha2 = "0.11"
+getrandom = "0.4"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+objc2-local-authentication = "0.3.2"
+objc2-foundation = "0.3.2"
+block2 = "0.6.2"
+mac-notification-sys = "0.6.15"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,1 +1,8 @@
 .superpowers/
+
+target/
+*.db
+*.db-wal
+*.db-shm
+.env
+.mcp.json

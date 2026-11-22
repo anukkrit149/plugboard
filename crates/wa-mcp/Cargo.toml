@@ -1,0 +1,19 @@
+[package]
+name = "wa-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wa-domain = { path = "../wa-domain" }
+wa-ipc = { path = "../wa-ipc" }
+rmcp.workspace = true
+schemars.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+wa-session = { path = "../wa-session", features = ["fake"] }
+tokio = { workspace = true, features = ["test-util"] }
+rmcp = { workspace = true, features = ["client"] }

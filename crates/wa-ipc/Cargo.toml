@@ -1,0 +1,10 @@
+[package]
+name = "wa-ipc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wa-domain = { path = "../wa-domain" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

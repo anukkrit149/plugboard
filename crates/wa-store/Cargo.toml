@@ -1,0 +1,9 @@
+[package]
+name = "wa-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+wa-domain = { path = "../wa-domain" }
+thiserror.workspace = true
