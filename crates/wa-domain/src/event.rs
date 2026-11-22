@@ -25,7 +25,7 @@ pub struct EventFilter {
 }
 
 /// What a filter needs to know about one event. Aliases are every known name for the chat/sender.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EventFacts {
     pub account: AccountLabel,
     pub event_type: EventType,

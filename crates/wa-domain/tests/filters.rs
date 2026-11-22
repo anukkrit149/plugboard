@@ -316,3 +316,14 @@ fn chat_ref_debug_hides_number() {
     let dbg = format!("{:?}", filter_chat("15551234567"));
     assert!(!dbg.contains("5551234567"));
 }
+
+#[test]
+fn identifier_schemas_are_plain_strings() {
+    for schema in [
+        schemars::schema_for!(AccountLabel),
+        schemars::schema_for!(ChatRef),
+    ] {
+        let json = serde_json::to_value(&schema).unwrap();
+        assert_eq!(json["type"], "string", "{json}");
+    }
+}
