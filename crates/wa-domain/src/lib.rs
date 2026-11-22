@@ -3,6 +3,7 @@
 mod event;
 mod ids;
 mod message;
+mod policy;
 mod status;
 
 pub use event::{EventFacts, EventFilter, EventRecord, EventType};
@@ -10,5 +11,9 @@ pub use ids::{AccountLabel, ChatRef, DomainError, Seq};
 pub use message::{
     ChatView, ContentState, ExternalContent, IncomingMessage, MediaMeta, MessageKind, MessageView,
     Mutation, Origin, SessionInput,
+};
+pub use policy::{
+    Grant, MAX_SEND_CHARS, OutboxState, RateLimiter, RefuseReason, RetryAfterMs, SendContext,
+    SendDecision, SendMode, decide_send,
 };
 pub use status::AccountStatus;
