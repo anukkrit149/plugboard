@@ -188,17 +188,17 @@ async fn login_from_logged_out_starts_clean() {
             fake.emit_pairing(PairingEvent::Linked);
         }
     });
-    let got = r
-        .cli()
+    let mut cli = r.cli().await;
+    let login = cli.admin_stream(
+        AdminRequest::Login {
+            label: label("fresh"),
+            use_phone: false,
+        },
+        |_| {},
+    );
+    let got = tokio::time::timeout(Duration::from_secs(5), login)
         .await
-        .admin_stream(
-            AdminRequest::Login {
-                label: label("fresh"),
-                use_phone: false,
-            },
-            |_| {},
-        )
-        .await
+        .expect("login finishes after a clean start")
         .unwrap();
     assert_eq!(got["linked"], true);
 }
