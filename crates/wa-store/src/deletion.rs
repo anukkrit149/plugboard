@@ -310,6 +310,33 @@ pub(crate) fn apply_mutation_in(
     }
 }
 
+const PRUNED_KEY: &str = "events_pruned_seq";
+
+/// The highest event seq retention has removed.
+pub(crate) fn pruned_floor(conn: &Connection) -> Result<i64, StoreError> {
+    let value: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+        .query_row([PRUNED_KEY], |r| r.get(0))
+        .optional()?;
+    match value {
+        None => Ok(0),
+        Some(bytes) => {
+            let bytes: [u8; 8] = bytes.try_into().map_err(|_| StoreError::InvalidState)?;
+            Ok(i64::from_be_bytes(bytes))
+        }
+    }
+}
+
+fn raise_pruned_floor(conn: &Connection, seq: i64) -> Result<(), StoreError> {
+    let floor = pruned_floor(conn)?.max(seq);
+    conn.prepare_cached(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )?
+    .execute(params![PRUNED_KEY, floor.to_be_bytes().to_vec()])?;
+    Ok(())
+}
+
 impl Store {
     /// Records a file downloaded for a grant, so a purge or retention can delete
     /// it. Only a message that still has content can have media.
@@ -367,10 +394,18 @@ impl Store {
                 .media_paths
                 .extend(purge(&tx, id, STATE_EXPIRED, None)?);
         }
-        report.events_removed = tx.execute(
-            "DELETE FROM events WHERE ts_ms < ?1",
-            [now_ms.saturating_sub(EVENT_RETENTION_MS)],
+        let event_cutoff = now_ms.saturating_sub(EVENT_RETENTION_MS);
+        // Remembered so a subscription behind this point learns it missed events.
+        let pruned: Option<i64> = tx.query_row(
+            "SELECT max(seq) FROM events WHERE ts_ms < ?1",
+            [event_cutoff],
+            |r| r.get(0),
         )?;
+        if let Some(pruned) = pruned {
+            raise_pruned_floor(&tx, pruned)?;
+        }
+        report.events_removed =
+            tx.execute("DELETE FROM events WHERE ts_ms < ?1", [event_cutoff])?;
         report.audit_removed = tx.execute(
             "DELETE FROM audit_log WHERE ts_ms < ?1",
             [now_ms.saturating_sub(AUDIT_RETENTION_MS)],

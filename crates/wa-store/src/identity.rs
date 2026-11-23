@@ -402,32 +402,39 @@ impl Store {
     /// suffixes removed. Without a mapping that is only `jid` itself (and its
     /// digits for a phone JID). A value that isn't a JID has no aliases.
     pub fn aliases_for(&self, a: &AccountLabel, jid: &str) -> Result<Vec<String>, StoreError> {
-        if !jid.contains('@') {
-            return Ok(Vec::new());
-        }
-        let bare = normalize_jid(jid);
-        let mapped: Option<(Option<String>, Option<String>)> = self
-            .conn
-            .prepare_cached(
-                "SELECT phone_jid, lid FROM identities
-                 WHERE account = ?1 AND (phone_jid = ?2 OR lid = ?2)",
-            )?
-            .query_row(params![a.as_str(), bare], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
+        aliases_in(&self.conn, a.as_str(), jid)
+    }
+}
 
-        let mut aliases = vec![bare];
-        if let Some((phone, lid)) = mapped {
-            for linked in [phone, lid].into_iter().flatten() {
-                if !aliases.contains(&linked) {
-                    aliases.push(linked);
-                }
+pub(crate) fn aliases_in(
+    conn: &Connection,
+    account: &str,
+    jid: &str,
+) -> Result<Vec<String>, StoreError> {
+    if !jid.contains('@') {
+        return Ok(Vec::new());
+    }
+    let bare = normalize_jid(jid);
+    let mapped: Option<(Option<String>, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT phone_jid, lid FROM identities
+             WHERE account = ?1 AND (phone_jid = ?2 OR lid = ?2)",
+        )?
+        .query_row(params![account, bare], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+
+    let mut aliases = vec![bare];
+    if let Some((phone, lid)) = mapped {
+        for linked in [phone, lid].into_iter().flatten() {
+            if !aliases.contains(&linked) {
+                aliases.push(linked);
             }
         }
-        let digits = aliases
-            .iter()
-            .find_map(|alias| numeric_user(alias, PN_SERVER))
-            .map(str::to_owned);
-        aliases.extend(digits);
-        Ok(aliases)
     }
+    let digits = aliases
+        .iter()
+        .find_map(|alias| numeric_user(alias, PN_SERVER))
+        .map(str::to_owned);
+    aliases.extend(digits);
+    Ok(aliases)
 }

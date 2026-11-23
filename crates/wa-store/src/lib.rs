@@ -11,9 +11,12 @@ mod grants;
 mod handle;
 mod identity;
 mod ingest;
+mod outbox;
 mod paths;
 mod policy;
+mod queries;
 mod schema;
+mod subscriptions;
 
 pub use accounts::AccountRow;
 pub use audit::AuditEntry;
@@ -21,8 +24,11 @@ pub use deletion::SweepReport;
 pub use handle::StoreHandle;
 pub use identity::MergeReport;
 pub use ingest::{IngestOutcome, MutationOutcome};
+pub use outbox::OutboxItem;
 pub use paths::Paths;
+pub use queries::Page;
 pub use schema::Store;
+pub use subscriptions::{EventBatch, SubscriptionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
