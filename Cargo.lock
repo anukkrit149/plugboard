@@ -2334,6 +2334,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-local-authentication",
  "qrcode",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

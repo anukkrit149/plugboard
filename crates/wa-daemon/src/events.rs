@@ -1,0 +1,107 @@
+//! Wakes waiting agents after a commit and serves durable subscriptions.
+
+use crate::{Clock, DaemonError};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use wa_domain::{Grant, Seq};
+use wa_store::{EventBatch, StoreHandle};
+
+const MAX_WAIT: Duration = Duration::from_secs(50);
+const READ_BATCH: u32 = 100;
+
+/// Signals that the event log changed. The value never moves backward, but an
+/// older seq still wakes waiters because merges can retype an existing event.
+pub struct EventBus {
+    tx: watch::Sender<Seq>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        Self {
+            tx: watch::channel(Seq(0)).0,
+        }
+    }
+
+    pub fn publish(&self, seq: Seq) {
+        self.tx.send_modify(|current| {
+            if seq.0 > current.0 {
+                *current = seq;
+            }
+        });
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Seq> {
+        self.tx.subscribe()
+    }
+}
+
+pub struct EventRouter {
+    store: StoreHandle,
+    bus: Arc<EventBus>,
+    clock: Arc<dyn Clock>,
+}
+
+impl EventRouter {
+    pub fn new(store: StoreHandle, bus: Arc<EventBus>, clock: Arc<dyn Clock>) -> Self {
+        Self { store, bus, clock }
+    }
+
+    async fn read(
+        &self,
+        g: &Grant,
+        name: &str,
+        holder: &str,
+        ack_through: Option<Seq>,
+    ) -> Result<EventBatch, DaemonError> {
+        let (g, name, holder) = (g.clone(), name.to_owned(), holder.to_owned());
+        let now = self.clock.now_ms();
+        self.store
+            .call(move |s| s.lease_and_read(&g, &name, &holder, ack_through, READ_BATCH, now))
+            .await
+            .map_err(DaemonError::Store)
+    }
+
+    /// Blocks until events are available or `timeout` passes, capped at 50 seconds.
+    pub async fn wait(
+        &self,
+        g: &Grant,
+        name: &str,
+        holder: &str,
+        ack_through: Option<Seq>,
+        timeout: Duration,
+    ) -> Result<EventBatch, DaemonError> {
+        let deadline = Instant::now() + timeout.min(MAX_WAIT);
+        let mut changes = self.bus.subscribe();
+        let mut ack = ack_through;
+        loop {
+            // Mark current before reading, so a commit during the read wakes us.
+            changes.borrow_and_update();
+            let batch = self.read(g, name, holder, ack.take()).await?;
+            if !batch.events.is_empty() || batch.truncated {
+                return Ok(batch);
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Ok(batch),
+            }
+        }
+    }
+
+    pub async fn get(
+        &self,
+        g: &Grant,
+        name: &str,
+        holder: &str,
+        ack_through: Option<Seq>,
+    ) -> Result<EventBatch, DaemonError> {
+        self.read(g, name, holder, ack_through).await
+    }
+}

@@ -31,3 +31,4 @@ block2.workspace = true
 wa-session = { path = "../wa-session", features = ["fake"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+rusqlite.workspace = true
