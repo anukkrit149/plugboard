@@ -1,9 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use wa_domain::{
-    AccountLabel, ChatRef, IncomingMessage, MediaMeta, MessageKind, Mutation, Origin, Seq,
-    SessionInput,
+    AccountLabel, ChatRef, IncomingMessage, MediaMeta, MessageKind, Origin, Seq, SessionInput,
 };
-use wa_store::{MergeReport, MutationOutcome, Paths, Store, StoreError};
+use wa_store::{MergeReport, Paths, Store, StoreError};
 
 const PN: &str = "15551234567@s.whatsapp.net";
 const LID: &str = "987654321@lid";
