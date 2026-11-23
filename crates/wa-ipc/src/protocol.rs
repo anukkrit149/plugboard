@@ -1,0 +1,223 @@
+//! The versioned protocol between the daemon, MCP bridges, and the CLI.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode, Seq};
+
+pub const IPC_VERSION: u32 = 1;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "role")]
+pub enum Role {
+    Bridge { grant_token: Option<String> },
+    Cli,
+}
+
+impl fmt::Debug for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bridge { grant_token } => f
+                .debug_struct("Bridge")
+                .field("has_token", &grant_token.is_some())
+                .finish(),
+            Self::Cli => f.write_str("Cli"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u32,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelloReply {
+    Ok,
+    Refused(IpcError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NotConnected,
+    Forbidden,
+    VersionMismatch,
+    AccountNotGranted,
+    SubscriptionBusy,
+    RateLimited,
+    NotFound,
+    Invalid,
+    Unavailable,
+    AuthDenied,
+    TooLarge,
+    DaemonUnavailable,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+pub struct IpcError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+impl IpcError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+}
+
+/// Requests an agent can make. Nothing here can approve, grant, unlink, or
+/// change policy.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "method")]
+pub enum BridgeRequest {
+    ListAccounts,
+    ListChats {
+        account: Option<AccountLabel>,
+        query: Option<String>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
+    GetMessages {
+        account: AccountLabel,
+        chat: ChatRef,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
+    SearchMessages {
+        query: String,
+        account: Option<AccountLabel>,
+        chat: Option<ChatRef>,
+        limit: Option<u32>,
+    },
+    GetContact {
+        account: AccountLabel,
+        contact: ChatRef,
+    },
+    DownloadMedia {
+        account: AccountLabel,
+        chat: ChatRef,
+        message_id: String,
+    },
+    CreateSubscription {
+        name: String,
+        filter: EventFilter,
+    },
+    ListSubscriptions,
+    DeleteSubscription {
+        name: String,
+    },
+    WaitForEvents {
+        subscription: String,
+        holder: String,
+        ack_through: Option<Seq>,
+        timeout_seconds: Option<u64>,
+    },
+    GetEvents {
+        subscription: String,
+        holder: String,
+        ack_through: Option<Seq>,
+    },
+    PeekSubscription {
+        subscription: String,
+    },
+    SendMessage {
+        account: AccountLabel,
+        chat: ChatRef,
+        text: String,
+    },
+    GetSendStatus {
+        outbox_id: i64,
+    },
+    LinkAccount {
+        label: AccountLabel,
+    },
+}
+
+/// Owner commands from the terminal.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "method")]
+pub enum AdminRequest {
+    AddAccount {
+        label: AccountLabel,
+        phone: Option<String>,
+    },
+    Login {
+        label: AccountLabel,
+        use_phone: bool,
+    },
+    Logout {
+        label: AccountLabel,
+    },
+    Connect {
+        project: String,
+        accounts: Vec<AccountLabel>,
+        allow_send: bool,
+    },
+    Disconnect {
+        project: String,
+    },
+    Status,
+    OutboxList,
+    OutboxApprove {
+        id: i64,
+    },
+    OutboxDeny {
+        id: i64,
+    },
+    SetSendMode {
+        account: AccountLabel,
+        mode: SendMode,
+    },
+    AllowlistAdd {
+        account: AccountLabel,
+        chat: ChatRef,
+    },
+    AllowlistRemove {
+        account: AccountLabel,
+        chat: ChatRef,
+    },
+    SubscriptionAdd {
+        project: String,
+        name: String,
+        filter: EventFilter,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestBody {
+    Bridge(BridgeRequest),
+    Admin(AdminRequest),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    pub body: RequestBody,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseBody {
+    Ok(Value),
+    Err(IpcError),
+    /// An intermediate update on a streaming request.
+    Event(Value),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub id: u64,
+    pub body: ResponseBody,
+}

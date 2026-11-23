@@ -4,7 +4,8 @@ use crate::identity::{aliases_in, canonical_person};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, params};
 use wa_domain::{
-    AccountLabel, ChatRef, ChatView, ContentState, ExternalContent, Grant, MessageKind, MessageView,
+    AccountLabel, ChatRef, ChatView, ContentState, ExternalContent, Grant, MediaMeta, MessageKind,
+    MessageView,
 };
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -194,6 +195,42 @@ impl Store {
             )?
             .query_row(params![account.as_str(), canonical], |r| r.get(0))?;
         Ok((canonical, exists))
+    }
+
+    /// The row and media reference for a received attachment. A tombstone or
+    /// view-once message has none to give.
+    pub fn media_for_message(
+        &self,
+        g: &Grant,
+        account: &AccountLabel,
+        chat: &ChatRef,
+        message_id: &str,
+    ) -> Result<(i64, MediaMeta), StoreError> {
+        scope(g, Some(account))?;
+        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat))?;
+        let row: Option<(i64, String, Option<String>, Option<i64>, Option<Vec<u8>>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, state, media_mime, media_size, media_ref FROM messages
+                 WHERE account = ?1 AND canonical_chat = ?2 AND msg_id = ?3
+                 ORDER BY id LIMIT 1",
+            )?
+            .query_row(params![account.as_str(), canonical, message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let (id, state, mime, size, media_ref) = row.ok_or(StoreError::NotFound)?;
+        match (state.as_str(), media_ref) {
+            ("present", Some(media_ref)) => Ok((
+                id,
+                MediaMeta {
+                    mime: mime.unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    size: size.unwrap_or(0).max(0) as u64,
+                    media_ref,
+                },
+            )),
+            _ => Err(StoreError::InvalidState),
+        }
     }
 
     pub fn list_chats(

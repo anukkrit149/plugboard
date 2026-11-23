@@ -2331,6 +2331,7 @@ dependencies = [
  "block2",
  "clap",
  "getrandom 0.4.3",
+ "libc",
  "objc2",
  "objc2-foundation",
  "objc2-local-authentication",
@@ -2367,6 +2368,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "wa-domain",
 ]
