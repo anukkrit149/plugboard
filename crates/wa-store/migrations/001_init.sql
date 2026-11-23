@@ -27,6 +27,8 @@ CREATE TABLE chats (
     jid                    TEXT NOT NULL,
     canonical_jid          TEXT NOT NULL,
     name                   TEXT,
+    -- timestamp of the message that set `name`, so older deliveries can't regress it
+    name_ms                INTEGER,
     is_group               INTEGER NOT NULL DEFAULT 0,
     last_message_ms        INTEGER,
     disappearing_timer_s   INTEGER,
@@ -38,6 +40,7 @@ CREATE TABLE contacts (
     account       TEXT NOT NULL REFERENCES accounts(label) ON DELETE CASCADE,
     jid           TEXT NOT NULL,
     display_name  TEXT,
+    name_ms       INTEGER,
     PRIMARY KEY (account, jid)
 ) STRICT;
 
@@ -80,6 +83,7 @@ CREATE TABLE messages (
     UNIQUE (account, canonical_chat, canonical_sender, msg_id)
 ) STRICT;
 CREATE INDEX messages_chat_ts ON messages(account, canonical_chat, ts_ms);
+CREATE INDEX messages_sender ON messages(account, canonical_sender);
 CREATE INDEX messages_expiry ON messages(expires_at) WHERE expires_at IS NOT NULL;
 
 -- External-content FTS5 index over message text, kept in sync by triggers.
@@ -108,6 +112,7 @@ CREATE TABLE events (
     ts_ms       INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX events_ts ON events(ts_ms);
+CREATE INDEX events_message ON events(message_id) WHERE message_id IS NOT NULL;
 
 CREATE TABLE grants (
     id          INTEGER PRIMARY KEY,

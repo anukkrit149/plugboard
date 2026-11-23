@@ -1,4 +1,5 @@
-//! `app.db`: schema, private paths, grants, send policy, and audit.
+//! `app.db`: schema, private paths, grants, send policy, audit, durable ingest,
+//! and identity merging.
 //!
 //! Nothing here prints tokens, phone numbers, or message text in errors,
 //! `Debug` output, or logs.
@@ -7,6 +8,8 @@ mod accounts;
 mod audit;
 mod grants;
 mod handle;
+mod identity;
+mod ingest;
 mod paths;
 mod policy;
 mod schema;
@@ -14,6 +17,8 @@ mod schema;
 pub use accounts::AccountRow;
 pub use audit::AuditEntry;
 pub use handle::StoreHandle;
+pub use identity::MergeReport;
+pub use ingest::{IngestOutcome, MutationOutcome};
 pub use paths::Paths;
 pub use schema::Store;
 

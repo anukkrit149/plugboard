@@ -1,10 +1,9 @@
 //! Per-account send mode and allowlist.
 
+use crate::identity::normalize_jid;
 use crate::{Store, StoreError};
 use rusqlite::{OptionalExtension, params};
 use wa_domain::{AccountLabel, ChatRef, SendMode};
-
-const PN_SERVER: &str = "s.whatsapp.net";
 
 fn mode_str(m: SendMode) -> &'static str {
     match m {
@@ -20,20 +19,6 @@ fn parse_mode(s: &str) -> Result<SendMode, StoreError> {
         "approve" => Ok(SendMode::Approve),
         "allowlist" => Ok(SendMode::Allowlist),
         _ => Err(StoreError::InvalidState),
-    }
-}
-
-/// True when `entry` names `chat_jid`: the exact JID, or for a phone entry the
-/// same digits on a phone-number JID (any `:device` suffix ignored). A LID
-/// never matches a phone entry here; identity links come later.
-fn entry_matches(entry: &ChatRef, chat_jid: &str) -> bool {
-    match entry {
-        ChatRef::Jid(jid) => jid == chat_jid,
-        ChatRef::Phone(digits) => chat_jid
-            .split_once('@')
-            .filter(|(_, server)| *server == PN_SERVER)
-            .and_then(|(user, _)| user.split(':').next())
-            .is_some_and(|user| user == digits),
     }
 }
 
@@ -95,16 +80,19 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Fails closed: an unknown account, an unknown LID, or an unparseable
-    /// stored entry all return `false`.
+    /// Matches any known alias of `chat_jid`, so an allowlisted phone number
+    /// covers its linked LID. Fails closed: an unknown account, a LID with no
+    /// mapping, a malformed device suffix, or an unparseable stored entry all
+    /// return `false`.
     pub fn is_allowlisted(&self, a: &AccountLabel, chat_jid: &str) -> Result<bool, StoreError> {
+        let aliases = self.aliases_for(a, chat_jid)?;
         let mut stmt = self
             .conn
             .prepare("SELECT entry FROM policies WHERE account = ?1 AND kind = 'allow'")?;
         let entries = stmt.query_map([a.as_str()], |r| r.get::<_, String>(0))?;
         for entry in entries {
-            if let Ok(entry) = ChatRef::parse(&entry?)
-                && entry_matches(&entry, chat_jid)
+            if let Ok(entry) = ChatRef::parse(&normalize_jid(&entry?))
+                && aliases.iter().any(|alias| entry.matches_alias(alias))
             {
                 return Ok(true);
             }
