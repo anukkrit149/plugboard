@@ -1807,3 +1807,114 @@ fn mutation_is_a_no_op_for_now() {
     assert_eq!((messages(&dir), events(&dir)), (1, 1));
     assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
 }
+
+fn view_once(id: &str, jid: &str) -> SessionInput {
+    input(IncomingMessage {
+        kind: MessageKind::ViewOnce,
+        ..msg(id, jid, jid)
+    })
+}
+
+#[test]
+fn placeholder_merged_with_later_view_once_is_announced() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    let second = s.ingest_batch(&[view_once("m1", PN)], 2).unwrap().inserted[0];
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(column::<String>(&dir, "kind", "m1"), "view_once");
+    assert_eq!(column::<String>(&dir, "state", "m1"), "view_once");
+    assert_eq!(
+        message_events(&dir, "m1"),
+        [received(first), updated(second)]
+    );
+    assert_eq!(report.latest_seq, Some(second));
+    assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn view_once_merged_with_later_placeholder_stays_view_once() {
+    let (dir, mut s) = setup();
+    let first = s.ingest_batch(&[view_once("m1", LID)], 1).unwrap().inserted[0];
+    s.ingest_batch(&[placeholder("m1", PN, Origin::Live)], 2)
+        .unwrap();
+
+    s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(column::<String>(&dir, "kind", "m1"), "view_once");
+    assert_eq!(column::<String>(&dir, "state", "m1"), "view_once");
+    assert_eq!(message_events(&dir, "m1"), [received(first)]);
+    assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn live_delivery_after_history_is_announced_once() {
+    for origin in [Origin::Live, Origin::Offline, Origin::Recovered] {
+        let (dir, mut s) = setup();
+        s.ingest_batch(&[readable("m1", PN, Origin::History)], 1)
+            .unwrap();
+
+        let announced = s.ingest_batch(&[readable("m1", PN, origin)], 2).unwrap();
+        assert_eq!(announced.inserted.len(), 1);
+        assert_eq!(announced.duplicates, 0);
+        assert_eq!(
+            message_events(&dir, "m1"),
+            [received(announced.inserted[0])]
+        );
+        assert_ne!(column::<String>(&dir, "origin", "m1"), "history");
+
+        let replay = s.ingest_batch(&[readable("m1", PN, origin)], 3).unwrap();
+        assert!(replay.inserted.is_empty());
+        assert_eq!(replay.duplicates, 1);
+    }
+}
+
+#[test]
+fn live_redelivery_after_event_retention_is_not_reannounced() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[readable("m1", PN, Origin::History)], 1)
+        .unwrap();
+    s.ingest_batch(&[readable("m1", PN, Origin::Live)], 2)
+        .unwrap();
+    db(&dir).execute("DELETE FROM events", []).unwrap();
+
+    let replay = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 3)
+        .unwrap();
+
+    assert!(replay.inserted.is_empty());
+    assert_eq!(events(&dir), 0);
+}
+
+#[test]
+fn history_redelivery_of_history_row_stays_silent() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[readable("m1", PN, Origin::History)], 1)
+        .unwrap();
+    let replay = s
+        .ingest_batch(&[readable("m1", PN, Origin::History)], 2)
+        .unwrap();
+    assert!(replay.inserted.is_empty());
+    assert_eq!(events(&dir), 0);
+}
+
+#[test]
+fn live_fill_of_history_placeholder_is_not_reannounced_after_retention() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[placeholder("m1", PN, Origin::History)], 1)
+        .unwrap();
+    s.ingest_batch(&[readable("m1", PN, Origin::Live)], 2)
+        .unwrap();
+    assert_eq!(column::<String>(&dir, "origin", "m1"), "live");
+    db(&dir).execute("DELETE FROM events", []).unwrap();
+
+    let replay = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 3)
+        .unwrap();
+
+    assert!(replay.inserted.is_empty());
+}

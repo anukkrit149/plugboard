@@ -4,7 +4,7 @@
 //! device-free wire JID before that. Only LID-keyed rows ever move, so learning
 //! a mapping twice changes nothing.
 
-use crate::ingest::{STATE_PRESENT, STATE_UNDECRYPTABLE, append_event};
+use crate::ingest::{STATE_PRESENT, STATE_UNDECRYPTABLE, STATE_VIEW_ONCE, append_event};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wa_domain::{AccountLabel, Seq};
@@ -252,10 +252,13 @@ fn merge_rows(
 ) -> Result<(), StoreError> {
     let kept = merge_fields(conn, keep)?;
     let lost = merge_fields(conn, loser)?;
-    // Only a present row can recover a placeholder; a tombstone never does.
+    // A decrypted copy resolves a placeholder. A view-once copy stays content-free
+    // but still tells the consumer what the placeholder was. Revoked and expired
+    // rows announce themselves through Task 6's mutations.
+    let resolves = |state: &str| state == STATE_PRESENT || state == STATE_VIEW_ONCE;
     let recovery = match (kept.state.as_str(), lost.state.as_str()) {
-        (STATE_UNDECRYPTABLE, STATE_PRESENT) => Some((keep, loser)),
-        (STATE_PRESENT, STATE_UNDECRYPTABLE) => Some((loser, keep)),
+        (STATE_UNDECRYPTABLE, other) if resolves(other) => Some((keep, loser)),
+        (other, STATE_UNDECRYPTABLE) if resolves(other) => Some((loser, keep)),
         _ => None,
     };
     let append_update = match recovery {
@@ -298,12 +301,14 @@ fn merge_rows(
     } else if is_tombstone(&lost.state) {
         conn.execute(
             "UPDATE messages SET
+                 kind = CASE WHEN kind = 'undecryptable' OR ?3 = 'view_once'
+                             THEN (SELECT kind FROM messages WHERE id = ?2) ELSE kind END,
                  state = (SELECT state FROM messages WHERE id = ?2),
                  revoked_ms = coalesce(revoked_ms, (SELECT revoked_ms FROM messages WHERE id = ?2)),
                  text = NULL, quoted_id = NULL, quoted_text = NULL,
                  media_mime = NULL, media_size = NULL, media_ref = NULL
              WHERE id = ?1",
-            params![keep, loser],
+            params![keep, loser, lost.state],
         )?;
         lost.state.as_str()
     } else if lost.state == STATE_PRESENT

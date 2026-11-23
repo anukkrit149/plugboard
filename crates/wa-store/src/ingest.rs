@@ -10,7 +10,7 @@ use wa_domain::{IncomingMessage, MessageKind, Mutation, Origin, Seq, SessionInpu
 
 pub(crate) const STATE_PRESENT: &str = "present";
 pub(crate) const STATE_UNDECRYPTABLE: &str = "undecryptable";
-const STATE_VIEW_ONCE: &str = "view_once";
+pub(crate) const STATE_VIEW_ONCE: &str = "view_once";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestOutcome {
@@ -212,8 +212,41 @@ fn store_message(
         )
         .optional()?;
     let Some(row) = row else {
+        // A message first seen through history sync was never announced, so its
+        // first real delivery is. Moving the origin keeps this idempotent even
+        // after retention removes the event.
+        let promoted: Option<i64> = if m.origin == Origin::History {
+            None
+        } else {
+            conn.prepare_cached(
+                "UPDATE messages SET origin = ?5
+                 WHERE account = ?1 AND canonical_chat = ?2 AND canonical_sender = ?3
+                   AND msg_id = ?4 AND origin = 'history'
+                   AND state NOT IN ('revoked', 'expired')
+                   AND NOT EXISTS (SELECT 1 FROM events WHERE events.message_id = messages.id)
+                 RETURNING id",
+            )?
+            .query_row(
+                params![
+                    account,
+                    canonical_chat,
+                    canonical_sender,
+                    m.id,
+                    origin_str(m.origin)
+                ],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let announce = |row: i64| -> Result<Stored, StoreError> {
+            let seq = append_event(conn, account, "message.received", row, now_ms)?;
+            Ok(Stored::Written(Some(seq)))
+        };
         if state == STATE_UNDECRYPTABLE {
-            return Ok(Stored::Duplicate);
+            return match promoted {
+                Some(row) => announce(row),
+                None => Ok(Stored::Duplicate),
+            };
         }
         // A retry can decrypt what the first delivery couldn't. Only a
         // placeholder is filled: stored content and tombstones never change on
@@ -244,7 +277,10 @@ fn store_message(
             )
             .optional()?;
         let Some(filled) = filled else {
-            return Ok(Stored::Duplicate);
+            return match promoted {
+                Some(row) => announce(row),
+                None => Ok(Stored::Duplicate),
+            };
         };
         conn.prepare_cached(
             "UPDATE accounts SET undecryptable = max(undecryptable - 1, 0) WHERE label = ?1",
