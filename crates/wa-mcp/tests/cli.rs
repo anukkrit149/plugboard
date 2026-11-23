@@ -226,7 +226,7 @@ async fn daemon_log_contains_no_seeded_secrets() {
         .set_account_status(&work, &AccountStatus::Connected, 1)
         .unwrap();
     let (_, token) = store
-        .create_grant("/project", &[work.clone()], true)
+        .create_grant("/project", std::slice::from_ref(&work), true)
         .unwrap();
     drop(store);
     let factory = Arc::new(FakeSessionFactory::default());
