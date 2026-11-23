@@ -1,8 +1,8 @@
 //! The durable write path. WhatsApp is acknowledged only after `ingest_batch`
-//! commits, so a batch either lands whole or not at all, and a redelivery is
-//! always a no-op.
+//! commits, so a batch either lands whole or not at all. A redelivery never adds
+//! a second copy; it can only fill an undecryptable placeholder.
 
-use crate::identity::{canonical_person, learn_from_alt, normalize_jid};
+use crate::identity::{MergeEvents, canonical_person, learn_from_alt, normalize_jid};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::PathBuf;
@@ -15,7 +15,8 @@ const STATE_VIEW_ONCE: &str = "view_once";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestOutcome {
     /// Seqs of the events this batch added and kept: `message.received` for a
-    /// new message, `message.updated` for a placeholder filled by a retry.
+    /// message first announced here, `message.updated` for a placeholder that
+    /// became readable after being announced.
     pub inserted: Vec<Seq>,
     /// Deliveries that changed no message.
     pub duplicates: usize,
@@ -132,14 +133,29 @@ fn store_message(
     conn: &Connection,
     m: &IncomingMessage,
     now_ms: i64,
+    merges: &mut MergeEvents,
 ) -> Result<Stored, StoreError> {
     let account = m.account.as_str();
     // Learn first, so this message is keyed under the merged identity.
-    learn_from_alt(conn, account, &m.sender, m.sender_alt.as_deref())?;
+    learn_from_alt(
+        conn,
+        account,
+        &m.sender,
+        m.sender_alt.as_deref(),
+        now_ms,
+        merges,
+    )?;
     let canonical_chat = if m.is_group {
         m.chat.clone()
     } else {
-        learn_from_alt(conn, account, &m.chat, m.chat_alt.as_deref())?;
+        learn_from_alt(
+            conn,
+            account,
+            &m.chat,
+            m.chat_alt.as_deref(),
+            now_ms,
+            merges,
+        )?;
         canonical_person(conn, account, &m.chat)?
     };
     let canonical_sender = canonical_person(conn, account, &m.sender)?;
@@ -234,8 +250,31 @@ fn store_message(
             "UPDATE accounts SET undecryptable = max(undecryptable - 1, 0) WHERE label = ?1",
         )?
         .execute([account])?;
-        // A consumer may already hold the placeholder, so tell it content arrived.
-        let seq = append_event(conn, m, "message.updated", filled, now_ms)?;
+        // A row with an event may have a consumer holding the placeholder, so it
+        // hears about the content whatever the origin. A row nobody was told
+        // about is announced as new, unless this is History.
+        let announced: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE message_id = ?1)")?
+            .query_row([filled], |r| r.get(0))?;
+        let seq = if announced {
+            Some(append_event(
+                conn,
+                account,
+                "message.updated",
+                filled,
+                now_ms,
+            )?)
+        } else if m.origin == Origin::History {
+            None
+        } else {
+            Some(append_event(
+                conn,
+                account,
+                "message.received",
+                filled,
+                now_ms,
+            )?)
+        };
         return Ok(Stored::Written(seq));
     };
 
@@ -245,31 +284,29 @@ fn store_message(
         )?
         .execute([account])?;
     }
-    let seq = append_event(conn, m, "message.received", row, now_ms)?;
-    Ok(Stored::Written(seq))
+    if m.origin == Origin::History {
+        return Ok(Stored::Written(None));
+    }
+    let seq = append_event(conn, account, "message.received", row, now_ms)?;
+    Ok(Stored::Written(Some(seq)))
 }
 
-/// Appends a live event for `row`. History never creates one. The event
-/// references the row and copies no content, so a purge reaches it.
-fn append_event(
+/// Appends an event for `row`. It references the row and copies no content, so
+/// a purge reaches it.
+pub(crate) fn append_event(
     conn: &Connection,
-    m: &IncomingMessage,
+    account: &str,
     event_type: &str,
     row: i64,
     now_ms: i64,
-) -> Result<Option<Seq>, StoreError> {
-    if m.origin == Origin::History {
-        return Ok(None);
-    }
+) -> Result<Seq, StoreError> {
     let seq: i64 = conn
         .prepare_cached(
             "INSERT INTO events (type, account, message_id, ts_ms)
              VALUES (?1, ?2, ?3, ?4) RETURNING seq",
         )?
-        .query_row(params![event_type, m.account.as_str(), row, now_ms], |r| {
-            r.get(0)
-        })?;
-    Ok(Some(Seq(seq)))
+        .query_row(params![event_type, account, row, now_ms], |r| r.get(0))?;
+    Ok(Seq(seq))
 }
 
 impl Store {
@@ -300,9 +337,10 @@ impl Store {
         let mut outcome = IngestOutcome::default();
         let mut added = Vec::new();
         let mut mutation_seq = None;
+        let mut merges = MergeEvents::default();
         for input in batch {
             match input {
-                SessionInput::Message(m) => match store_message(&tx, m, now_ms)? {
+                SessionInput::Message(m) => match store_message(&tx, m, now_ms, &mut merges)? {
                     Stored::Written(Some(seq)) => added.push(seq),
                     Stored::Written(None) => {}
                     Stored::Duplicate => outcome.duplicates += 1,
@@ -327,7 +365,16 @@ impl Store {
                 outcome.duplicates += 1;
             }
         }
-        outcome.latest_seq = outcome.inserted.iter().copied().max().max(mutation_seq);
+        // A retyped event is not new, so it only affects `latest_seq`.
+        outcome.inserted.extend(&merges.appended);
+        outcome.inserted.sort_unstable();
+        outcome.latest_seq = outcome
+            .inserted
+            .iter()
+            .copied()
+            .max()
+            .max(mutation_seq)
+            .max(merges.latest());
         tx.commit()?;
         Ok(outcome)
     }

@@ -374,23 +374,101 @@ fn decrypted_view_once_redelivery_stays_content_free() {
     assert_eq!(undecryptable(&s), 0);
 }
 
-#[test]
-fn history_redelivery_fills_placeholder_without_a_live_event() {
-    let (dir, mut s) = setup();
-    let placeholder = input(IncomingMessage {
+fn placeholder(id: &str, jid: &str, origin: Origin) -> SessionInput {
+    input(IncomingMessage {
         kind: MessageKind::Undecryptable,
-        ..msg("m1", PN, PN)
-    });
-    let first = s.ingest_batch(&[placeholder], 1).unwrap().inserted[0];
-    let history = input(IncomingMessage {
-        origin: Origin::History,
-        ..msg("m1", PN, PN)
-    });
-    let out = s.ingest_batch(&[history], 2).unwrap();
+        text: None,
+        origin,
+        ..msg(id, jid, jid)
+    })
+}
+
+fn readable(id: &str, jid: &str, origin: Origin) -> SessionInput {
+    input(IncomingMessage {
+        origin,
+        ..msg(id, jid, jid)
+    })
+}
+
+fn received(seq: Seq) -> (Seq, String) {
+    (seq, "message.received".to_owned())
+}
+
+fn updated(seq: Seq) -> (Seq, String) {
+    (seq, "message.updated".to_owned())
+}
+
+#[test]
+fn fill_of_a_row_with_an_event_emits_one_update_for_every_origin() {
+    for origin in [
+        Origin::Live,
+        Origin::Offline,
+        Origin::Recovered,
+        Origin::History,
+    ] {
+        let (dir, mut s) = setup();
+        let first = s
+            .ingest_batch(&[placeholder("m1", PN, Origin::Live)], 1)
+            .unwrap()
+            .inserted[0];
+        let fill = readable("m1", PN, origin);
+        let out = s.ingest_batch(std::slice::from_ref(&fill), 2).unwrap();
+
+        assert_eq!((out.inserted.len(), out.duplicates), (1, 0), "{origin:?}");
+        let update = out.inserted[0];
+        assert_eq!(out.latest_seq, Some(update));
+        assert_eq!(
+            message_events(&dir, "m1"),
+            vec![received(first), updated(update)],
+            "{origin:?}"
+        );
+        assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+        assert_eq!(undecryptable(&s), 0);
+
+        let again = s.ingest_batch(&[fill], 3).unwrap();
+        assert_eq!((again.inserted.len(), again.duplicates), (0, 1));
+        assert_eq!(message_events(&dir, "m1").len(), 2);
+    }
+}
+
+#[test]
+fn live_fill_of_a_row_without_an_event_emits_received() {
+    for origin in [Origin::Live, Origin::Offline, Origin::Recovered] {
+        let (dir, mut s) = setup();
+        let first = s
+            .ingest_batch(&[placeholder("m1", PN, Origin::History)], 1)
+            .unwrap();
+        assert!(first.inserted.is_empty());
+        let fill = readable("m1", PN, origin);
+        let out = s.ingest_batch(std::slice::from_ref(&fill), 2).unwrap();
+
+        assert_eq!((out.inserted.len(), out.duplicates), (1, 0), "{origin:?}");
+        assert_eq!(out.latest_seq, Some(out.inserted[0]));
+        assert_eq!(
+            message_events(&dir, "m1"),
+            vec![received(out.inserted[0])],
+            "{origin:?}"
+        );
+        assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+
+        let again = s.ingest_batch(&[fill], 3).unwrap();
+        assert_eq!((again.inserted.len(), again.duplicates), (0, 1));
+        assert_eq!(message_events(&dir, "m1").len(), 1);
+    }
+}
+
+#[test]
+fn history_fill_of_a_row_without_an_event_emits_nothing() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[placeholder("m1", PN, Origin::History)], 1)
+        .unwrap();
+    let out = s
+        .ingest_batch(&[readable("m1", PN, Origin::History)], 2)
+        .unwrap();
 
     assert!(out.inserted.is_empty());
     assert_eq!(out.latest_seq, None);
-    assert_eq!(single_message_seq(&dir, "m1"), first);
+    assert_eq!(events(&dir), 0);
     assert_eq!(column::<String>(&dir, "state", "m1"), "present");
     assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
     assert_eq!(undecryptable(&s), 0);
@@ -786,7 +864,8 @@ fn merge_keeps_earliest_when_phone_row_came_first() {
         report,
         MergeReport {
             rewritten: 0,
-            merged_duplicates: 1
+            merged_duplicates: 1,
+            latest_seq: None,
         }
     );
     assert_eq!(single_message_seq(&dir, "m1"), a);
@@ -805,7 +884,8 @@ fn learn_identity_is_idempotent() {
         again,
         MergeReport {
             rewritten: 0,
-            merged_duplicates: 0
+            merged_duplicates: 0,
+            latest_seq: None,
         }
     );
     assert_eq!(single_message_seq(&dir, "m1"), a);
@@ -839,7 +919,8 @@ fn merge_handles_group_where_only_sender_changes() {
         report,
         MergeReport {
             rewritten: 2,
-            merged_duplicates: 1
+            merged_duplicates: 1,
+            latest_seq: None,
         }
     );
     assert_eq!(single_message_seq(&dir, "m1"), a);
@@ -1104,6 +1185,329 @@ fn failed_merge_changes_nothing() {
 }
 
 #[test]
+fn merge_retypes_the_readable_event_when_the_placeholder_came_first() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    let second = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 2)
+        .unwrap()
+        .inserted[0];
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(
+        report,
+        MergeReport {
+            rewritten: 1,
+            merged_duplicates: 1,
+            latest_seq: Some(second),
+        }
+    );
+    let expected = vec![received(first), updated(second)];
+    assert_eq!(message_events(&dir, "m1"), expected);
+    assert_eq!(events(&dir), 2);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+    assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
+    assert_eq!(undecryptable(&s), 0);
+    assert_fts_consistent(&dir);
+
+    // Idempotent: nothing more is announced, by a relearn or a redelivery.
+    assert_eq!(
+        s.learn_identity(&work(), PN, LID).unwrap(),
+        MergeReport::default()
+    );
+    let replay = s
+        .ingest_batch(&[readable("m1", LID, Origin::Live)], 3)
+        .unwrap();
+    assert_eq!((replay.inserted.len(), replay.duplicates), (0, 1));
+    assert_eq!(message_events(&dir, "m1"), expected);
+}
+
+#[test]
+fn merge_appends_an_update_when_only_the_kept_placeholder_had_an_event() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    s.ingest_batch(&[readable("m1", PN, Origin::History)], 2)
+        .unwrap();
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    let update = report.latest_seq.expect("a new event to announce");
+    assert!(update > first);
+    let expected = vec![received(first), updated(update)];
+    assert_eq!(message_events(&dir, "m1"), expected);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+    assert_eq!(
+        s.learn_identity(&work(), PN, LID).unwrap(),
+        MergeReport::default()
+    );
+    assert_eq!(message_events(&dir, "m1"), expected);
+}
+
+#[test]
+fn merge_appends_an_update_when_the_kept_readable_row_had_no_event() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[readable("m1", PN, Origin::History)], 1)
+        .unwrap();
+    let placeholder_seq = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 2)
+        .unwrap()
+        .inserted[0];
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    let update = report.latest_seq.expect("a new event to announce");
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![received(placeholder_seq), updated(update)]
+    );
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+}
+
+#[test]
+fn merge_of_an_unannounced_placeholder_keeps_the_received_event() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[placeholder("m1", LID, Origin::History)], 1)
+        .unwrap();
+    let live = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 2)
+        .unwrap()
+        .inserted[0];
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(report.latest_seq, None);
+    assert_eq!(message_events(&dir, "m1"), vec![received(live)]);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+}
+
+#[test]
+fn merge_with_the_readable_event_first_keeps_the_drop_behavior() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    s.ingest_batch(&[placeholder("m1", LID, Origin::Live)], 2)
+        .unwrap();
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(report.latest_seq, None);
+    assert_eq!(message_events(&dir, "m1"), vec![received(first)]);
+    assert_eq!(events(&dir), 1);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+}
+
+#[test]
+fn merge_retypes_a_kept_event_newer_than_the_placeholder_event() {
+    let (dir, mut s) = setup();
+    // The earliest row is readable, but its event is newer than the
+    // placeholder's, so a consumer can have seen the placeholder first.
+    s.ingest_batch(&[placeholder("m1", LID, Origin::History)], 1)
+        .unwrap();
+    let placeholder_seq = s
+        .ingest_batch(&[placeholder("m1", PN, Origin::Live)], 2)
+        .unwrap()
+        .inserted[0];
+    let readable_seq = s
+        .ingest_batch(&[readable("m1", LID, Origin::Live)], 3)
+        .unwrap()
+        .inserted[0];
+    assert!(readable_seq > placeholder_seq);
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(report.latest_seq, Some(readable_seq));
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![received(placeholder_seq), updated(readable_seq)]
+    );
+}
+
+#[test]
+fn merge_of_many_copies_emits_exactly_one_update() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    let rest = s
+        .ingest_batch(
+            &[
+                input(msg("m1", PN, LID)),
+                input(msg("m1", LID, PN)),
+                input(msg("m1", PN, PN)),
+            ],
+            2,
+        )
+        .unwrap();
+    let last = *rest.inserted.last().unwrap();
+
+    let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+    assert_eq!(report.merged_duplicates, 3);
+    assert_eq!(report.latest_seq, Some(last));
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![received(first), updated(last)]
+    );
+    assert_eq!(events(&dir), 2);
+    assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn merge_without_recovery_reports_no_seq() {
+    for make in [readable, placeholder] {
+        let (dir, mut s) = setup();
+        let first = s
+            .ingest_batch(&[make("m1", LID, Origin::Live)], 1)
+            .unwrap()
+            .inserted[0];
+        s.ingest_batch(&[make("m1", PN, Origin::Live)], 2).unwrap();
+
+        let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+        assert_eq!(report.merged_duplicates, 1);
+        assert_eq!(report.latest_seq, None);
+        assert_eq!(message_events(&dir, "m1"), vec![received(first)]);
+    }
+}
+
+#[test]
+fn merge_of_a_placeholder_and_a_tombstone_stays_content_free() {
+    for placeholder_first in [true, false] {
+        let (dir, mut s) = setup();
+        let (first, second) = if placeholder_first {
+            (
+                placeholder("m1", LID, Origin::Live),
+                readable("m1", PN, Origin::Live),
+            )
+        } else {
+            (
+                readable("m1", LID, Origin::Live),
+                placeholder("m1", PN, Origin::Live),
+            )
+        };
+        s.ingest_batch(&[first], 1).unwrap();
+        s.ingest_batch(&[second], 2).unwrap();
+        db(&dir)
+            .execute_batch(
+                "UPDATE messages SET state = 'revoked', revoked_ms = 7, text = NULL
+                 WHERE state = 'present'",
+            )
+            .unwrap();
+
+        let report = s.learn_identity(&work(), PN, LID).unwrap();
+
+        assert_eq!(report.latest_seq, None);
+        assert_eq!(column::<String>(&dir, "state", "m1"), "revoked");
+        assert_eq!(column::<Option<String>>(&dir, "text", "m1"), None);
+        assert_eq!(fts_hits(&dir, "needle"), 0);
+        assert_eq!(
+            count(
+                &dir,
+                "SELECT count(*) FROM events WHERE type = 'message.updated'"
+            ),
+            0
+        );
+        assert_fts_consistent(&dir);
+    }
+}
+
+#[test]
+fn failed_merge_keeps_event_types() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    let second = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 2)
+        .unwrap()
+        .inserted[0];
+    db(&dir)
+        .execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON messages
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+        )
+        .unwrap();
+
+    assert!(s.learn_identity(&work(), PN, LID).is_err());
+
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![received(first), received(second)]
+    );
+    assert_eq!(undecryptable(&s), 1);
+}
+
+#[test]
+fn ingest_reports_a_retyped_merge_event_for_waking() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    let second = s
+        .ingest_batch(&[readable("m1", PN, Origin::Live)], 2)
+        .unwrap()
+        .inserted[0];
+    let teaches = input(IncomingMessage {
+        sender_alt: Some(LID.to_owned()),
+        ..msg("m1", PN, PN)
+    });
+
+    let out = s.ingest_batch(&[teaches], 3).unwrap();
+
+    assert!(out.inserted.is_empty(), "the retyped event is not new");
+    assert_eq!(out.duplicates, 1);
+    assert_eq!(out.latest_seq, Some(second));
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![received(first), updated(second)]
+    );
+}
+
+#[test]
+fn ingest_reports_an_appended_merge_event() {
+    let (dir, mut s) = setup();
+    let first = s
+        .ingest_batch(&[placeholder("m1", LID, Origin::Live)], 1)
+        .unwrap()
+        .inserted[0];
+    s.ingest_batch(&[readable("m1", PN, Origin::History)], 2)
+        .unwrap();
+    let teaches = input(IncomingMessage {
+        sender_alt: Some(LID.to_owned()),
+        ..msg("m1", PN, PN)
+    });
+
+    let out = s.ingest_batch(&[teaches], 77).unwrap();
+
+    assert_eq!((out.inserted.len(), out.duplicates), (1, 1));
+    let update = out.inserted[0];
+    assert_eq!(out.latest_seq, Some(update));
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![received(first), updated(update)]
+    );
+    assert_eq!(
+        count(
+            &dir,
+            &format!("SELECT ts_ms FROM events WHERE seq = {}", update.0)
+        ),
+        77
+    );
+}
+
+#[test]
 fn alt_fields_learn_the_mapping_in_the_same_batch() {
     let (dir, mut s) = setup();
     let first = s.ingest_batch(&[from_lid("m1")], 1).unwrap().inserted[0];
@@ -1180,7 +1584,8 @@ fn conflicting_mapping_keeps_the_first_and_never_blocks_ingest() {
             s.learn_identity(&work(), phone, lid).unwrap(),
             MergeReport {
                 rewritten: 0,
-                merged_duplicates: 0
+                merged_duplicates: 0,
+                latest_seq: None,
             }
         );
     }

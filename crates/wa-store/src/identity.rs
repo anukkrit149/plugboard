@@ -4,10 +4,10 @@
 //! device-free wire JID before that. Only LID-keyed rows ever move, so learning
 //! a mapping twice changes nothing.
 
-use crate::ingest::{STATE_PRESENT, STATE_UNDECRYPTABLE};
+use crate::ingest::{STATE_PRESENT, STATE_UNDECRYPTABLE, append_event};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use wa_domain::AccountLabel;
+use wa_domain::{AccountLabel, Seq};
 
 const PN_SERVER: &str = "s.whatsapp.net";
 const LID_SERVER: &str = "lid";
@@ -20,6 +20,21 @@ pub struct MergeReport {
     pub rewritten: usize,
     /// Duplicate rows removed.
     pub merged_duplicates: usize,
+    /// Highest event seq this merge created or retyped, for waking subscribers.
+    pub latest_seq: Option<Seq>,
+}
+
+/// Events merges changed, so the caller can report them and wake subscribers.
+#[derive(Default)]
+pub(crate) struct MergeEvents {
+    pub(crate) appended: Vec<Seq>,
+    pub(crate) retyped: Vec<Seq>,
+}
+
+impl MergeEvents {
+    pub(crate) fn latest(&self) -> Option<Seq> {
+        self.appended.iter().chain(&self.retyped).copied().max()
+    }
 }
 
 fn is_digits(s: &str) -> bool {
@@ -71,17 +86,19 @@ pub(crate) fn learn_from_alt(
     account: &str,
     jid: &str,
     alt: Option<&str>,
+    now_ms: i64,
+    events: &mut MergeEvents,
 ) -> Result<(), StoreError> {
     let Some(alt) = alt else {
         return Ok(());
     };
     let (first, second) = (normalize_jid(jid), normalize_jid(alt));
     if numeric_user(&first, PN_SERVER).is_some() && numeric_user(&second, LID_SERVER).is_some() {
-        link(conn, account, &first, &second)?;
+        link(conn, account, &first, &second, now_ms, events)?;
     } else if numeric_user(&first, LID_SERVER).is_some()
         && numeric_user(&second, PN_SERVER).is_some()
     {
-        link(conn, account, &second, &first)?;
+        link(conn, account, &second, &first, now_ms, events)?;
     }
     Ok(())
 }
@@ -95,6 +112,8 @@ fn link(
     account: &str,
     phone: &str,
     lid: &str,
+    now_ms: i64,
+    events: &mut MergeEvents,
 ) -> Result<MergeReport, StoreError> {
     let known: bool = conn
         .prepare_cached(
@@ -142,10 +161,10 @@ fn link(
         if let Some(holder) = holder {
             report.merged_duplicates += 1;
             if holder < id {
-                merge_rows(conn, account, holder, id)?;
+                merge_rows(conn, account, holder, id, now_ms, events)?;
                 continue;
             }
-            merge_rows(conn, account, id, holder)?;
+            merge_rows(conn, account, id, holder, now_ms, events)?;
         }
         conn.execute(
             "UPDATE messages SET canonical_chat = ?2, canonical_sender = ?3 WHERE id = ?1",
@@ -180,10 +199,70 @@ fn merge_fields(conn: &Connection, id: i64) -> Result<MergeFields, StoreError> {
     )?)
 }
 
+/// Makes sure a consumer that saw `placeholder`'s event hears that the message
+/// is now readable. Retypes the readable copy's event when it is newer, and
+/// returns true when a new `message.updated` must be appended instead.
+fn announce_recovery(
+    conn: &Connection,
+    placeholder: i64,
+    readable: i64,
+    events: &mut MergeEvents,
+) -> Result<bool, StoreError> {
+    let first: Option<i64> = conn.query_row(
+        "SELECT min(seq) FROM events WHERE message_id = ?1",
+        [placeholder],
+        |r| r.get(0),
+    )?;
+    let Some(first) = first else {
+        return Ok(false); // Nobody was told about the placeholder.
+    };
+    let copies: Vec<(i64, String)> = conn
+        .prepare("SELECT seq, type FROM events WHERE message_id = ?1 ORDER BY seq")?
+        .query_map([readable], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let Some((copy_seq, _)) = copies.first() else {
+        return Ok(true);
+    };
+    // A readable event before the placeholder's, or an update after it, already
+    // tells the consumer.
+    if copies
+        .iter()
+        .any(|(seq, kind)| *seq < first || kind == "message.updated")
+    {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE events SET type = 'message.updated' WHERE seq = ?1",
+        [copy_seq],
+    )?;
+    events.retyped.push(Seq(*copy_seq));
+    Ok(false)
+}
+
 /// Folds `loser` into `keep` and deletes it. `keep` retains its row and wire
 /// JIDs. A tombstone on either side wins, then the newest edit, then a readable
 /// copy over an undecryptable placeholder.
-fn merge_rows(conn: &Connection, account: &str, keep: i64, loser: i64) -> Result<(), StoreError> {
+fn merge_rows(
+    conn: &Connection,
+    account: &str,
+    keep: i64,
+    loser: i64,
+    now_ms: i64,
+    events: &mut MergeEvents,
+) -> Result<(), StoreError> {
+    let kept = merge_fields(conn, keep)?;
+    let lost = merge_fields(conn, loser)?;
+    // Only a present row can recover a placeholder; a tombstone never does.
+    let recovery = match (kept.state.as_str(), lost.state.as_str()) {
+        (STATE_UNDECRYPTABLE, STATE_PRESENT) => Some((keep, loser)),
+        (STATE_PRESENT, STATE_UNDECRYPTABLE) => Some((loser, keep)),
+        _ => None,
+    };
+    let append_update = match recovery {
+        Some((placeholder, readable)) => announce_recovery(conn, placeholder, readable, events)?,
+        None => false,
+    };
+
     // One message.received event survives: the earliest of the pair. It moves
     // to `keep` if only the loser had one (for example, a History survivor).
     conn.execute(
@@ -202,9 +281,16 @@ fn merge_rows(conn: &Connection, account: &str, keep: i64, loser: i64) -> Result
         "UPDATE media_files SET message_id = ?1 WHERE message_id = ?2",
         params![keep, loser],
     )?;
+    if append_update {
+        events.appended.push(append_event(
+            conn,
+            account,
+            "message.updated",
+            keep,
+            now_ms,
+        )?);
+    }
 
-    let kept = merge_fields(conn, keep)?;
-    let lost = merge_fields(conn, loser)?;
     let is_tombstone = |state: &str| TOMBSTONE_STATES.contains(&state);
 
     let final_state = if is_tombstone(&kept.state) {
@@ -220,8 +306,8 @@ fn merge_rows(conn: &Connection, account: &str, keep: i64, loser: i64) -> Result
             params![keep, loser],
         )?;
         lost.state.as_str()
-    } else if lost.edited_ms > kept.edited_ms
-        || (kept.state == STATE_UNDECRYPTABLE && lost.state == STATE_PRESENT)
+    } else if lost.state == STATE_PRESENT
+        && (lost.edited_ms > kept.edited_ms || kept.state == STATE_UNDECRYPTABLE)
     {
         conn.execute(
             "UPDATE messages SET
@@ -281,7 +367,15 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let report = link(&tx, a.as_str(), &phone, &lid)?;
+        // This API takes no clock, so an appended event uses the database's.
+        let now_ms: i64 = tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut events = MergeEvents::default();
+        let mut report = link(&tx, a.as_str(), &phone, &lid, now_ms, &mut events)?;
+        report.latest_seq = events.latest();
         tx.commit()?;
         Ok(report)
     }
