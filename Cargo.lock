@@ -2402,6 +2402,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "tempfile",
+ "thiserror",
  "tokio",
  "wa-domain",
  "whatsapp-rust",
