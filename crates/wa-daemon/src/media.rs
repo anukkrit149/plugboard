@@ -99,3 +99,20 @@ impl Drop for DownloadGuard {
             .remove(&self.key);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_are_capped_and_the_same_file_runs_once() {
+        let slots = Arc::new(DownloadSlots::default());
+        let first = slots.try_begin(1, 1).expect("first download");
+        assert!(slots.try_begin(1, 1).is_none());
+        let second = slots.try_begin(2, 1).expect("second download");
+        assert!(slots.try_begin(3, 1).is_none());
+        drop(first);
+        assert!(slots.try_begin(3, 1).is_some());
+        drop(second);
+    }
+}

@@ -377,3 +377,16 @@ async fn start_all_leaves_replaced_and_outdated_stopped() {
     assert_eq!(r.factory.session(&a).runs(), 0);
     assert_eq!(r.factory.session(&b).runs(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn outdated_alert_names_the_command_that_resumes_it() {
+    let r = rig(&["work"]).await;
+    let work = label("work");
+    let fake = r.factory.session(&work);
+    r.sup.start(&work).await.unwrap();
+    wait_status(&r.sup, &work, AccountStatus::Connected).await;
+    fake.exit(SessionExit::Outdated);
+    wait_status(&r.sup, &work, AccountStatus::Outdated).await;
+    let notes = r.notifier.notes();
+    assert!(notes[0].1.contains("wa-mcp reconnect"), "{}", notes[0].1);
+}

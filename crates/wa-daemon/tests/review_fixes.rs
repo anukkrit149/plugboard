@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use wa_daemon::{DaemonDeps, DaemonServer, FakeOwnerAuth, RecordingNotifier, SystemClock};
+use wa_daemon::{
+    AuthError, DaemonDeps, DaemonServer, FakeOwnerAuth, OwnerAuth, RecordingNotifier, SystemClock,
+};
 use wa_domain::{
     AccountLabel, AccountStatus, ChatRef, EventFilter, IncomingMessage, MediaMeta, MessageKind,
     Mutation, Origin, SendMode, SessionInput,
@@ -70,7 +72,28 @@ impl Drop for Rig {
     }
 }
 
+/// Turns sending off while the owner's approval prompt is open.
+struct SendsOffDuringPrompt {
+    db: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl OwnerAuth for SendsOffDuringPrompt {
+    async fn confirm(&self, _reason: &str) -> Result<(), AuthError> {
+        let mut store = Store::open(&self.db).unwrap();
+        store.set_send_mode(&work(), SendMode::Off).unwrap();
+        Ok(())
+    }
+}
+
 async fn rig_with(setup: impl FnOnce(&mut Store, &Paths)) -> Rig {
+    rig_with_auth(setup, |_| None).await
+}
+
+async fn rig_with_auth(
+    setup: impl FnOnce(&mut Store, &Paths),
+    custom_auth: impl FnOnce(&Paths) -> Option<Arc<dyn OwnerAuth>>,
+) -> Rig {
     let dir = tempfile::Builder::new()
         .prefix("wa")
         .tempdir_in("/tmp")
@@ -101,7 +124,7 @@ async fn rig_with(setup: impl FnOnce(&mut Store, &Paths)) -> Rig {
     let server = DaemonServer::bind(DaemonDeps {
         paths: paths.clone(),
         factory: factory.clone(),
-        auth: auth.clone(),
+        auth: custom_auth(&paths).unwrap_or_else(|| auth.clone()),
         notifier: Arc::new(RecordingNotifier::default()),
         clock: Arc::new(SystemClock),
     })
@@ -309,6 +332,37 @@ async fn approval_rechecks_mode() {
         })
         .await
         .unwrap();
+    let got = r
+        .cli()
+        .await
+        .admin(AdminRequest::OutboxApprove { id })
+        .await;
+    assert_eq!(got.unwrap_err().code, ErrorCode::Forbidden);
+    assert!(r.fake().sent().is_empty());
+}
+
+#[tokio::test]
+async fn approval_rechecks_policy_after_the_prompt() {
+    let r = rig_with_auth(
+        |_, _| {},
+        |paths| {
+            Some(Arc::new(SendsOffDuringPrompt {
+                db: paths.app_db.clone(),
+            }))
+        },
+    )
+    .await;
+    let held = r
+        .bridge()
+        .await
+        .bridge(BridgeRequest::SendMessage {
+            account: work(),
+            chat: chat(),
+            text: "x".to_owned(),
+        })
+        .await
+        .unwrap();
+    let id = held["outbox_id"].as_i64().unwrap();
     let got = r
         .cli()
         .await

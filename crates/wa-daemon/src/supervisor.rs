@@ -63,7 +63,9 @@ fn alert_text(status: &AccountStatus) -> Option<&'static str> {
     match status {
         AccountStatus::LoggedOut => Some("was logged out. Run wa-mcp login to relink it."),
         AccountStatus::TempBanned { .. } => Some("is temporarily banned. Sends are paused."),
-        AccountStatus::Outdated => Some("needs a wa-mcp upgrade."),
+        AccountStatus::Outdated => {
+            Some("needs a wa-mcp upgrade. After upgrading, run wa-mcp reconnect.")
+        }
         AccountStatus::Replaced => {
             Some("was replaced by another client and has stopped. Run wa-mcp reconnect to resume.")
         }
