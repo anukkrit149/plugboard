@@ -1,6 +1,7 @@
 //! Runs one WhatsApp account on `whatsapp-rust`.
 
 use super::map::{OwnIdentity, is_admin_revoke, map_history, map_undecryptable, map_with_origin};
+use super::net::{AbortOnDrop, RacingDialer, watch_link};
 use crate::traits::{
     PairingEvent, SendFailure, SentMessage, SessionError, SessionExit, SessionFactory, SessionSink,
     WhatsAppSession,
@@ -19,6 +20,7 @@ use whatsapp_rust::buffa::Message as _;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::transport::TokioWebSocketTransportFactory;
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LazyHistorySync};
 use whatsapp_rust::wacore_binary::JidExt;
 
@@ -350,8 +352,10 @@ impl WhatsAppSession for RealSession {
             terminal: Arc::clone(&self.terminal),
             history: Arc::new(Semaphore::new(1)),
         });
+        let link_sink = Arc::clone(&sink);
         let built = Bot::builder()
             .with_backend(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new().with_dialer(RacingDialer))
             .with_inbound_durability_hook(Hook {
                 account: self.account.clone(),
                 sink,
@@ -368,7 +372,10 @@ impl WhatsAppSession for RealSession {
             Ok(bot) => bot,
             Err(_) => return SessionExit::Failed("cannot start WhatsApp client".to_owned()),
         };
-        *self.client.lock().expect("client lock") = Some(bot.client());
+        let client = bot.client();
+        let link = tokio::spawn(watch_link(Arc::downgrade(&client), link_sink));
+        let _link = AbortOnDrop(link.abort_handle());
+        *self.client.lock().expect("client lock") = Some(client);
         let reason = bot.run().await;
         *self.client.lock().expect("client lock") = None;
         let terminal = self.terminal.lock().expect("terminal lock").take();

@@ -2,6 +2,7 @@
 
 mod adapter;
 mod map;
+mod net;
 
 pub use adapter::RealSessionFactory;
 pub use map::{
