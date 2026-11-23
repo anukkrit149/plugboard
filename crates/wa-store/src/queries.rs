@@ -13,6 +13,8 @@ const MAX_LIMIT: u32 = 200;
 const MESSAGE_COLUMNS: &str = "m.id, m.account, m.canonical_chat, m.canonical_sender, m.msg_id,
     m.ts_ms, m.from_me, m.kind, m.state, m.text, m.wire_sender";
 
+type MediaRow = (i64, String, Option<String>, Option<i64>, Option<Vec<u8>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -208,7 +210,7 @@ impl Store {
     ) -> Result<(i64, MediaMeta), StoreError> {
         scope(g, Some(account))?;
         let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat))?;
-        let row: Option<(i64, String, Option<String>, Option<i64>, Option<Vec<u8>>)> = self
+        let row: Option<MediaRow> = self
             .conn
             .prepare_cached(
                 "SELECT id, state, media_mime, media_size, media_ref FROM messages
