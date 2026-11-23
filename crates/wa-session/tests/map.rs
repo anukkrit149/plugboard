@@ -1,3 +1,6 @@
+// Protobuf and library structs are built by assigning fields to a default.
+#![allow(clippy::field_reassign_with_default)]
+
 use std::sync::Arc;
 use wa_domain::{AccountLabel, MessageKind, Mutation, Origin, SessionInput};
 use wa_session::real::{OwnIdentity, map_history, map_inbound, map_undecryptable};
@@ -21,12 +24,13 @@ fn jid(s: &str) -> Jid {
 
 fn info(chat: &str, sender: &str, from_me: bool) -> MessageInfo {
     let mut info = MessageInfo::default();
-    let mut source = MessageSource::default();
-    source.chat = jid(chat);
-    source.sender = jid(sender);
-    source.is_from_me = from_me;
-    source.is_group = chat.ends_with("@g.us");
-    info.source = source;
+    info.source = MessageSource {
+        chat: jid(chat),
+        sender: jid(sender),
+        is_from_me: from_me,
+        is_group: chat.ends_with("@g.us"),
+        ..MessageSource::default()
+    };
     info.id = "outer".into();
     info.push_name = "Asha".into();
     info.timestamp = chrono::DateTime::from_timestamp_millis(5_000).unwrap();
