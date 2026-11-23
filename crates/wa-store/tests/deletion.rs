@@ -323,13 +323,22 @@ fn redelivery_never_clears_existing_expiry() {
 #[test]
 fn missing_timer_uses_last_known_chat_timer() {
     let (dir, mut s) = setup();
-    s.ingest_batch(&[ephemeral("m1", 1_000, 86_400)], 2_000)
-        .unwrap();
-    let next = SessionInput::Message(IncomingMessage {
+    s.ingest_batch(&[live("m1")], 1).unwrap();
+    s.apply_mutation(
+        &Mutation::ChatTimer {
+            account: work(),
+            chat: PN.to_owned(),
+            secs: Some(86_400),
+        },
+        2,
+    )
+    .unwrap();
+    let replayed = SessionInput::Message(IncomingMessage {
         ts_ms: 3_000,
+        origin: Origin::Offline,
         ..msg("m2")
     });
-    s.ingest_batch(&[next], 4_000).unwrap();
+    s.ingest_batch(&[replayed], 4_000).unwrap();
     assert_eq!(expires(&dir, "m2"), Some(3_000 + DAY_MS));
 }
 
@@ -340,15 +349,16 @@ fn chat_timer_mutation_sets_and_clears_the_timer() {
     let set = Mutation::ChatTimer {
         account: work(),
         chat: PN.to_owned(),
-        secs: Some(60),
+        secs: Some(604_800),
     };
     s.apply_mutation(&set, 2).unwrap();
     let timed = SessionInput::Message(IncomingMessage {
         ts_ms: 3_000,
+        origin: Origin::Offline,
         ..msg("m2")
     });
     s.ingest_batch(&[timed], 4_000).unwrap();
-    assert_eq!(expires(&dir, "m2"), Some(63_000));
+    assert_eq!(expires(&dir, "m2"), Some(3_000 + 7 * DAY_MS));
 
     let clear = Mutation::ChatTimer {
         account: work(),
@@ -358,6 +368,7 @@ fn chat_timer_mutation_sets_and_clears_the_timer() {
     s.apply_mutation(&clear, 5_000).unwrap();
     let plain = SessionInput::Message(IncomingMessage {
         ts_ms: 6_000,
+        origin: Origin::Offline,
         ..msg("m3")
     });
     s.ingest_batch(&[plain], 7_000).unwrap();

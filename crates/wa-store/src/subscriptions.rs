@@ -3,7 +3,7 @@
 
 use crate::deletion::pruned_floor;
 use crate::identity::aliases_in;
-use crate::queries::{clamp_limit, message_view, scope};
+use crate::queries::{RESPONSE_BUDGET, clamp_limit, encoded_len, message_view, scope};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wa_domain::{
@@ -12,8 +12,10 @@ use wa_domain::{
 
 const LEASE_MS: i64 = 90_000;
 const MAX_NAME_CHARS: usize = 64;
-/// Upper bound on events examined to report lag or pending counts.
-const COUNT_SCAN_LIMIT: u32 = 10_000;
+/// Rows one read may examine, so a narrow filter can't hold the single writer
+/// through the whole log. Reads resume from where the last one stopped.
+const EXAMINE_LIMIT: usize = 2_000;
+const COUNT_LIMIT: u32 = 2_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionInfo {
@@ -31,6 +33,19 @@ pub struct EventBatch {
     pub truncated: bool,
     /// The value to pass as `ack_through` once this batch is handled.
     pub latest_seq: Seq,
+    /// More of the log remains to read now, even if this batch is empty.
+    pub more_pending: bool,
+}
+
+/// Matching events after a position, without taking a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peek {
+    pub count: u32,
+    pub latest: Seq,
+    pub account: Option<AccountLabel>,
+    /// Resume the next peek from here.
+    pub scanned_through: Seq,
+    pub reached_end: bool,
 }
 
 struct Row {
@@ -124,7 +139,7 @@ struct Scan {
     matched: Vec<RawEvent>,
     /// Highest seq examined.
     last_seen: Option<i64>,
-    /// False when the scan stopped early at `max` matches.
+    /// False when the scan stopped early at `max` matches or the row limit.
     reached_end: bool,
 }
 
@@ -147,7 +162,9 @@ fn scan(
         last_seen: None,
         reached_end: true,
     };
+    let mut examined = 0;
     while let Some(r) = rows.next()? {
+        examined += 1;
         let event = RawEvent {
             seq: r.get(0)?,
             event_type: parse_event_type(&r.get::<_, String>(1)?)?,
@@ -164,6 +181,10 @@ fn scan(
                 out.reached_end = false;
                 break;
             }
+        }
+        if examined >= EXAMINE_LIMIT {
+            out.reached_end = false;
+            break;
         }
     }
     Ok(out)
@@ -254,7 +275,7 @@ impl Store {
             .into_iter()
             .map(|name| {
                 let row = load(&self.conn, g, &name)?;
-                let pending = scan(&self.conn, g, &row.filter, row.acked, COUNT_SCAN_LIMIT)?;
+                let pending = scan(&self.conn, g, &row.filter, row.acked, COUNT_LIMIT)?;
                 Ok(SubscriptionInfo {
                     name,
                     acked: Seq(row.acked),
@@ -300,15 +321,36 @@ impl Store {
             }
             acked = ack;
         }
-        let truncated = acked < pruned_floor(&tx)?;
+        // Reported once: the cursor moves past what retention already removed.
+        let floor = pruned_floor(&tx)?;
+        let truncated = acked < floor;
+        acked = acked.max(floor);
         let found = scan(&tx, g, &row.filter, acked, clamp_limit(max))?;
+        let last_seen = found.last_seen;
+        let mut more_pending = !found.reached_end;
         let mut delivered = row.delivered.max(acked);
-        if let Some(last) = found.last_seen {
+        let mut events: Vec<EventRecord> = Vec::with_capacity(found.matched.len());
+        let mut used = 0;
+        let mut cut = false;
+        for event in found.matched {
+            let seq = event.seq;
+            let record = to_record(&tx, event)?;
+            let size = encoded_len(&record)?;
+            if !events.is_empty() && used + size > RESPONSE_BUDGET {
+                cut = true;
+                more_pending = true;
+                break;
+            }
+            used += size;
+            delivered = delivered.max(seq);
+            events.push(record);
+        }
+        if !cut && let Some(last) = last_seen {
             delivered = delivered.max(last);
         }
         // Nothing to hand over, so the consumer has nothing to ack: move past
         // events this filter doesn't want instead of rescanning them forever.
-        if found.matched.is_empty() && found.reached_end {
+        if events.is_empty() {
             acked = delivered;
         }
         tx.prepare_cached(
@@ -323,38 +365,44 @@ impl Store {
             holder,
             now_ms.saturating_add(LEASE_MS)
         ])?;
-        let events = found
-            .matched
-            .into_iter()
-            .map(|event| to_record(&tx, event))
-            .collect::<Result<Vec<_>, _>>()?;
         tx.commit()?;
         Ok(EventBatch {
             events,
             truncated,
             latest_seq: Seq(delivered),
+            more_pending,
         })
     }
 
     /// Pending matching events and the newest one's seq, without leasing.
     pub fn peek_new(&self, g: &Grant, name: &str) -> Result<(u32, Seq), StoreError> {
-        let (count, latest, _) = self.peek_detail(g, name)?;
-        Ok((count, latest))
+        let peek = self.peek_from(g, name, Seq(0), false)?;
+        Ok((peek.count, peek.latest))
     }
 
-    /// Like `peek_new`, plus the account of the newest pending event.
-    pub fn peek_detail(
+    /// Looks for matching events after `from` or the cursor, whichever is later.
+    /// With `for_channel`, refuses a subscription that doesn't name a chat or
+    /// sender, even if it was recreated after the channel started.
+    pub fn peek_from(
         &self,
         g: &Grant,
         name: &str,
-    ) -> Result<(u32, Seq, Option<AccountLabel>), StoreError> {
+        from: Seq,
+        for_channel: bool,
+    ) -> Result<Peek, StoreError> {
         let row = load(&self.conn, g, name)?;
-        let found = scan(&self.conn, g, &row.filter, row.acked, COUNT_SCAN_LIMIT)?;
+        if for_channel && row.filter.validate_for_channel().is_err() {
+            return Err(StoreError::InvalidState);
+        }
+        let start = row.acked.max(from.0);
+        let found = scan(&self.conn, g, &row.filter, start, COUNT_LIMIT)?;
         let newest = found.matched.last();
-        Ok((
-            found.matched.len() as u32,
-            Seq(newest.map_or(row.acked, |event| event.seq)),
-            newest.map(|event| event.account.clone()),
-        ))
+        Ok(Peek {
+            count: found.matched.len() as u32,
+            latest: Seq(newest.map_or(start, |event| event.seq)),
+            account: newest.map(|event| event.account.clone()),
+            scanned_through: Seq(found.last_seen.unwrap_or(start)),
+            reached_end: found.reached_end,
+        })
     }
 }

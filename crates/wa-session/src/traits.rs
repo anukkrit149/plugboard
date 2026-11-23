@@ -94,6 +94,8 @@ pub trait WhatsAppSession: Send + Sync {
     async fn start_pair_code(&self, phone: &str) -> Result<(), SessionError>;
     async fn logout(&self) -> Result<(), SessionError>;
     async fn shutdown(&self);
+    /// This account's own JID in the addressing `chat` uses, once linked.
+    fn own_jid(&self, chat: &str) -> Option<String>;
 }
 
 pub trait SessionFactory: Send + Sync {

@@ -131,6 +131,12 @@ pub enum Mutation {
         chat: String,
         secs: Option<u32>,
     },
+    /// A group's subject, from history sync. Written by a person, so untrusted.
+    ChatName {
+        account: AccountLabel,
+        chat: String,
+        name: String,
+    },
 }
 
 impl fmt::Debug for Mutation {
@@ -160,6 +166,12 @@ impl fmt::Debug for Mutation {
                 .field("account", account)
                 .field("chat", &Redacted)
                 .field("secs", secs)
+                .finish(),
+            Self::ChatName { account, .. } => f
+                .debug_struct("ChatName")
+                .field("account", account)
+                .field("chat", &Redacted)
+                .field("name", &Redacted)
                 .finish(),
         }
     }

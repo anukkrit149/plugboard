@@ -68,16 +68,36 @@ impl Store {
         Ok(())
     }
 
+    /// Removes every entry naming this person or chat, under any known alias.
+    /// Returns whether anything was removed.
     pub fn allowlist_remove(
         &mut self,
         a: &AccountLabel,
         chat: &ChatRef,
     ) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
-            "DELETE FROM policies WHERE account = ?1 AND kind = 'allow' AND entry = ?2",
-            params![a.as_str(), entry_key(chat)],
-        )?;
-        Ok(changed > 0)
+        let jid = match chat {
+            ChatRef::Phone(digits) => format!("{digits}@s.whatsapp.net"),
+            ChatRef::Jid(jid) => jid.clone(),
+        };
+        let aliases = self.aliases_for(a, &jid)?;
+        let entries: Vec<String> = self
+            .conn
+            .prepare("SELECT entry FROM policies WHERE account = ?1 AND kind = 'allow'")?
+            .query_map([a.as_str()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut removed = false;
+        for entry in entries {
+            let matches = entry == entry_key(chat)
+                || ChatRef::parse(&normalize_jid(&entry))
+                    .is_ok_and(|parsed| aliases.iter().any(|alias| parsed.matches_alias(alias)));
+            if matches {
+                removed |= self.conn.execute(
+                    "DELETE FROM policies WHERE account = ?1 AND kind = 'allow' AND entry = ?2",
+                    params![a.as_str(), entry],
+                )? > 0;
+            }
+        }
+        Ok(removed)
     }
 
     /// Matches any known alias of `chat_jid`, so an allowlisted phone number

@@ -10,6 +10,8 @@ use wa_domain::{
 
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
+/// Keeps a response well inside the 1 MiB IPC frame.
+pub(crate) const RESPONSE_BUDGET: usize = 512 * 1024;
 const MESSAGE_COLUMNS: &str = "m.id, m.account, m.canonical_chat, m.canonical_sender, m.msg_id,
     m.ts_ms, m.from_me, m.kind, m.state, m.text, m.wire_sender";
 
@@ -174,6 +176,12 @@ fn literal_fts_query(query: &str) -> Option<String> {
     (!tokens.is_empty()).then(|| tokens.join(" "))
 }
 
+pub(crate) fn encoded_len<T: serde::Serialize>(value: &T) -> Result<usize, StoreError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|_| StoreError::InvalidState)
+}
+
 fn parse_message_cursor(cursor: &str) -> Result<(i64, i64), StoreError> {
     let (ts, id) = cursor.split_once(':').ok_or(StoreError::InvalidState)?;
     Ok((
@@ -322,15 +330,25 @@ impl Store {
                 raw_message,
             )?
             .collect::<Result<_, _>>()?;
-        let has_more = rows.len() > limit as usize;
-        let mut next_cursor = None;
+        let mut more = rows.len() > limit as usize;
+        let mut position = None;
+        let mut used = 0;
         let mut items = Vec::with_capacity(rows.len().min(limit as usize));
         for raw in rows.into_iter().take(limit as usize) {
-            if has_more {
-                next_cursor = Some(format!("{}:{}", raw.ts_ms, raw.id));
+            let at = (raw.ts_ms, raw.id);
+            let view = to_view(&self.conn, raw)?;
+            let size = encoded_len(&view)?;
+            if !items.is_empty() && used + size > RESPONSE_BUDGET {
+                more = true;
+                break;
             }
-            items.push(to_view(&self.conn, raw)?);
+            used += size;
+            position = Some(at);
+            items.push(view);
         }
+        let next_cursor = position
+            .filter(|_| more)
+            .map(|(ts, id)| format!("{ts}:{id}"));
         Ok(Page { items, next_cursor })
     }
 
@@ -374,9 +392,18 @@ impl Store {
                 raw_message,
             )?
             .collect::<Result<_, _>>()?;
-        rows.into_iter()
-            .map(|raw| to_view(&self.conn, raw))
-            .collect()
+        let mut used = 0;
+        let mut found = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let view = to_view(&self.conn, raw)?;
+            let size = encoded_len(&view)?;
+            if !found.is_empty() && used + size > RESPONSE_BUDGET {
+                break;
+            }
+            used += size;
+            found.push(view);
+        }
+        Ok(found)
     }
 
     pub fn get_contact(

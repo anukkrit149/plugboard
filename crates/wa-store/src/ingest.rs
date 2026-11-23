@@ -12,6 +12,22 @@ use wa_domain::{IncomingMessage, MessageKind, Mutation, Origin, Seq, SessionInpu
 pub(crate) const STATE_PRESENT: &str = "present";
 pub(crate) const STATE_UNDECRYPTABLE: &str = "undecryptable";
 pub(crate) const STATE_VIEW_ONCE: &str = "view_once";
+/// WhatsApp's own text limit. Anything longer is cut, so one hostile message
+/// can't exceed a response frame.
+pub(crate) const MAX_TEXT_BYTES: usize = 65_536;
+pub(crate) const MAX_NAME_BYTES: usize = 256;
+
+/// The longest prefix of `text` within `max` bytes, on a character boundary.
+pub(crate) fn capped(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestOutcome {
@@ -73,7 +89,8 @@ fn upsert_chat(
     // chat, and only when the other person sent the message.
     let name = (!m.is_group && !m.from_me)
         .then_some(m.display_name.as_deref())
-        .flatten();
+        .flatten()
+        .map(|name| capped(name, MAX_NAME_BYTES));
     conn.prepare_cached(
         "INSERT INTO chats (account, jid, canonical_jid, name, name_ms, is_group, last_message_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -103,7 +120,10 @@ fn upsert_contact(conn: &Connection, m: &IncomingMessage) -> Result<(), StoreErr
     if m.from_me {
         return Ok(());
     }
-    let name = m.display_name.as_deref();
+    let name = m
+        .display_name
+        .as_deref()
+        .map(|name| capped(name, MAX_NAME_BYTES));
     conn.prepare_cached(
         "INSERT INTO contacts (account, jid, display_name, name_ms) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (account, jid) DO UPDATE SET
@@ -169,7 +189,11 @@ fn store_message(
     let media = m.media.as_ref().filter(|_| has_content);
     // The length comes from the sender; an absurd value must not fail the batch.
     let media_size = media.map(|x| i64::try_from(x.size).unwrap_or(i64::MAX));
-    let text = m.text.as_deref().filter(|_| has_content);
+    let text = m
+        .text
+        .as_deref()
+        .map(|text| capped(text, MAX_TEXT_BYTES))
+        .filter(|_| has_content);
     let quoted_id = m.quoted_id.as_deref().filter(|_| has_content);
 
     // ON CONFLICT on the dedupe key, not OR IGNORE, so other constraint

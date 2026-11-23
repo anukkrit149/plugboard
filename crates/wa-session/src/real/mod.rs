@@ -4,4 +4,6 @@ mod adapter;
 mod map;
 
 pub use adapter::RealSessionFactory;
-pub use map::{OwnIdentity, map_history, map_inbound, map_undecryptable, map_with_origin};
+pub use map::{
+    OwnIdentity, is_admin_revoke, map_history, map_inbound, map_undecryptable, map_with_origin,
+};

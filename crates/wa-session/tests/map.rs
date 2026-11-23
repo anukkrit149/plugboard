@@ -405,3 +405,116 @@ fn history_view_once_has_no_content() {
     assert_eq!(m.text, None);
     assert!(m.media.is_none());
 }
+
+#[test]
+fn media_reference_keeps_only_download_fields() {
+    use whatsapp_rust::buffa::Message as _;
+    let mut quoted = wa::ContextInfo::default();
+    quoted.stanza_id = Some("earlier".to_owned());
+    quoted.quoted_message = MessageField::some(text("quoted secret"));
+    let mut image = wa::message::ImageMessage::default();
+    image.caption = Some("old caption".to_owned());
+    image.jpeg_thumbnail = Some(vec![9; 16]);
+    image.context_info = MessageField::some(quoted);
+    image.mimetype = Some("image/jpeg".to_owned());
+    image.file_length = Some(42);
+    image.direct_path = Some("/path".to_owned());
+    image.url = Some("https://example.invalid/m".to_owned());
+    image.media_key = Some(vec![1; 32]);
+    image.file_sha256 = Some(vec![2; 32]);
+    image.file_enc_sha256 = Some(vec![3; 32]);
+    let mut msg = wa::Message::default();
+    msg.image_message = MessageField::some(image);
+    let m = message(map(msg, info(PEER, PEER, false)));
+    assert_eq!(m.quoted_id.as_deref(), Some("earlier"));
+    let media = m.media.unwrap();
+    let stored = wa::Message::decode_from_slice(&media.media_ref).unwrap();
+    let kept = stored.image_message.as_option().unwrap();
+    assert_eq!(kept.caption, None);
+    assert_eq!(kept.jpeg_thumbnail, None);
+    assert!(!kept.context_info.is_set());
+    assert_eq!(kept.direct_path.as_deref(), Some("/path"));
+    assert_eq!(kept.media_key.as_deref(), Some(&[1u8; 32][..]));
+    assert_eq!(kept.file_sha256.as_deref(), Some(&[2u8; 32][..]));
+    assert_eq!(kept.file_enc_sha256.as_deref(), Some(&[3u8; 32][..]));
+    assert_eq!(kept.file_length, Some(42));
+    let raw = String::from_utf8_lossy(&media.media_ref);
+    assert!(!raw.contains("quoted secret") && !raw.contains("old caption"));
+}
+
+#[test]
+fn every_media_type_strips_its_caption() {
+    use whatsapp_rust::buffa::Message as _;
+    let mut video = wa::message::VideoMessage::default();
+    video.caption = Some("secret".to_owned());
+    video.media_key = Some(vec![1; 32]);
+    let mut doc = wa::message::DocumentMessage::default();
+    doc.caption = Some("secret".to_owned());
+    doc.file_name = Some("secret.pdf".to_owned());
+    doc.media_key = Some(vec![1; 32]);
+    let mut with_video = wa::Message::default();
+    with_video.video_message = MessageField::some(video);
+    let mut with_doc = wa::Message::default();
+    with_doc.document_message = MessageField::some(doc);
+    for msg in [with_video, with_doc] {
+        let media = message(map(msg, info(PEER, PEER, false))).media.unwrap();
+        assert!(!String::from_utf8_lossy(&media.media_ref).contains("secret"));
+        assert!(wa::Message::decode_from_slice(&media.media_ref).is_ok());
+    }
+}
+
+#[test]
+fn group_ephemeral_setting_is_ignored() {
+    let mut p = protocol(
+        wa::message::protocol_message::Type::EphemeralSetting,
+        "x",
+        true,
+        None,
+        None,
+    );
+    p.ephemeral_expiration = Some(86_400);
+    assert!(matches!(
+        map(with_protocol(p), info(GROUP, MEMBER, false)),
+        SessionInput::Ignored
+    ));
+}
+
+#[test]
+fn admin_revoke_is_held_for_verification() {
+    let mut admin = info(GROUP, ADMIN, false);
+    admin.edit = EditAttribute::AdminRevoke;
+    let held = inbound(revoke_msg(false, Some(MEMBER), Some(GROUP)), admin, None);
+    assert!(wa_session::real::is_admin_revoke(&held));
+    let own = inbound(
+        revoke_msg(true, None, Some(GROUP)),
+        info(GROUP, MEMBER, false),
+        None,
+    );
+    assert!(!wa_session::real::is_admin_revoke(&own));
+    let plain = inbound(text("hi"), info(GROUP, MEMBER, false), None);
+    assert!(!wa_session::real::is_admin_revoke(&plain));
+}
+
+#[test]
+fn history_group_name_is_recorded_as_untrusted_name() {
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.to_owned();
+    conv.name = Some("Project Falcon".to_owned());
+    conv.messages = vec![history_message("a", false, Some(MEMBER), text("one"))];
+    let out = map_history(&work(), &own(), &conv);
+    assert_eq!(out.len(), 2);
+    match &out[0] {
+        SessionInput::Mutation(Mutation::ChatName { chat, name, .. }) => {
+            assert_eq!((chat.as_str(), name.as_str()), (GROUP, "Project Falcon"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn direct_chat_history_records_no_chat_name() {
+    let mut conv = wa::Conversation::default();
+    conv.id = PEER.to_owned();
+    conv.name = Some("Asha".to_owned());
+    assert!(map_history(&work(), &own(), &conv).is_empty());
+}

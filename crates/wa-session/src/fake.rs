@@ -181,6 +181,10 @@ impl WhatsAppSession for FakeSession {
     async fn shutdown(&self) {
         self.exit(SessionExit::Stopped);
     }
+
+    fn own_jid(&self, _chat: &str) -> Option<String> {
+        Some("15550000000@s.whatsapp.net".to_owned())
+    }
 }
 
 #[derive(Default)]

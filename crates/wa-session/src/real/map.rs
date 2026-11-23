@@ -34,6 +34,23 @@ fn quoted(context: &MessageField<wa::ContextInfo>) -> Option<String> {
     context.as_option().and_then(|c| c.stanza_id.clone())
 }
 
+/// Copies only what a download needs. Captions, thumbnails, and quoted messages
+/// stay out of the stored reference, so a revoke or edit can't leave them behind.
+macro_rules! download_fields {
+    ($source:expr, $kind:ty) => {{
+        let mut kept = <$kind>::default();
+        kept.url = $source.url.clone();
+        kept.mimetype = $source.mimetype.clone();
+        kept.file_sha256 = $source.file_sha256.clone();
+        kept.file_length = $source.file_length;
+        kept.media_key = $source.media_key.clone();
+        kept.file_enc_sha256 = $source.file_enc_sha256.clone();
+        kept.direct_path = $source.direct_path.clone();
+        kept.media_key_timestamp = $source.media_key_timestamp;
+        MessageField::some(kept)
+    }};
+}
+
 fn media_meta(mime: Option<&str>, size: Option<u64>, carrier: wa::Message) -> Option<MediaMeta> {
     Some(MediaMeta {
         mime: mime.unwrap_or("application/octet-stream").to_owned(),
@@ -48,6 +65,7 @@ fn carrier_with(set: impl FnOnce(&mut wa::Message)) -> wa::Message {
     carrier
 }
 
+#[allow(clippy::field_reassign_with_default)] // Generated protobuf types.
 fn read_content(message: &wa::Message) -> Content {
     if message.is_view_once() {
         return Content {
@@ -63,35 +81,41 @@ fn read_content(message: &wa::Message) -> Content {
         .or_else(|| base.get_caption())
         .map(str::to_owned);
     let (kind, quoted_id, media) = if let Some(m) = base.image_message.as_option() {
-        let carrier = carrier_with(|c| c.image_message = base.image_message.clone());
+        let carrier =
+            carrier_with(|c| c.image_message = download_fields!(m, wa::message::ImageMessage));
         (
             MessageKind::Image,
             quoted(&m.context_info),
             media_meta(m.mimetype.as_deref(), m.file_length, carrier),
         )
     } else if let Some(m) = base.video_message.as_option() {
-        let carrier = carrier_with(|c| c.video_message = base.video_message.clone());
+        let carrier =
+            carrier_with(|c| c.video_message = download_fields!(m, wa::message::VideoMessage));
         (
             MessageKind::Video,
             quoted(&m.context_info),
             media_meta(m.mimetype.as_deref(), m.file_length, carrier),
         )
     } else if let Some(m) = base.audio_message.as_option() {
-        let carrier = carrier_with(|c| c.audio_message = base.audio_message.clone());
+        let carrier =
+            carrier_with(|c| c.audio_message = download_fields!(m, wa::message::AudioMessage));
         (
             MessageKind::Audio,
             quoted(&m.context_info),
             media_meta(m.mimetype.as_deref(), m.file_length, carrier),
         )
     } else if let Some(m) = base.document_message.as_option() {
-        let carrier = carrier_with(|c| c.document_message = base.document_message.clone());
+        let carrier = carrier_with(|c| {
+            c.document_message = download_fields!(m, wa::message::DocumentMessage)
+        });
         (
             MessageKind::Document,
             quoted(&m.context_info),
             media_meta(m.mimetype.as_deref(), m.file_length, carrier),
         )
     } else if let Some(m) = base.sticker_message.as_option() {
-        let carrier = carrier_with(|c| c.sticker_message = base.sticker_message.clone());
+        let carrier =
+            carrier_with(|c| c.sticker_message = download_fields!(m, wa::message::StickerMessage));
         (
             MessageKind::Sticker,
             quoted(&m.context_info),
@@ -143,7 +167,7 @@ fn map_protocol(
             let author = if by_author {
                 stanza_sender
             } else if info.source.is_group && info.edit == EditAttribute::AdminRevoke {
-                // The server sets this stanza attribute only for a real admin delete.
+                // The adapter confirms admin rights before committing this.
                 match key.and_then(|k| k.participant.clone()) {
                     Some(participant) => participant,
                     None => return SessionInput::Ignored,
@@ -174,6 +198,9 @@ fn map_protocol(
                 _ => SessionInput::Ignored,
             }
         }
+        // Group members can't be trusted to set the timer for everyone's
+        // messages. Each group message carries its own.
+        Some(ProtocolType::EphemeralSetting) if info.source.is_group => SessionInput::Ignored,
         Some(ProtocolType::EphemeralSetting) => SessionInput::Mutation(Mutation::ChatTimer {
             account: account.clone(),
             chat,
@@ -181,6 +208,21 @@ fn map_protocol(
         }),
         _ => SessionInput::Ignored,
     }
+}
+
+/// A delete of someone else's message, claimed by a group admin. The stanza
+/// attribute alone doesn't prove the sender is an admin.
+pub fn is_admin_revoke(m: &InboundMessage) -> bool {
+    let info = m.info.as_ref();
+    let Some(p) = m.message.get_base_message().protocol_message.as_option() else {
+        return false;
+    };
+    let key = p.key.as_option();
+    p.r#type == Some(ProtocolType::REVOKE)
+        && info.source.is_group
+        && info.edit == EditAttribute::AdminRevoke
+        && key.and_then(|k| k.from_me) != Some(true)
+        && key.and_then(|k| k.participant.as_ref()).is_some()
 }
 
 fn chat_alt(info: &MessageInfo) -> Option<String> {
@@ -297,50 +339,59 @@ pub fn map_history(
         return Vec::new();
     }
     let is_group = chat.ends_with("@g.us");
-    conversation
-        .messages
-        .iter()
-        .filter_map(|item| {
-            let web = item.message.as_option()?;
-            let key = web.key.as_option()?;
-            let id = key.id.clone().filter(|id| !id.is_empty())?;
-            let message = web.message.as_option()?;
-            if message.get_base_message().protocol_message.is_set() {
-                return None;
-            }
-            let from_me = key.from_me == Some(true);
-            let sender = if from_me {
-                own_jid(own, &chat)?
-            } else if is_group {
-                web.participant
-                    .clone()
-                    .or_else(|| key.participant.clone())?
-            } else {
-                chat.clone()
-            };
-            let content = read_content(message);
-            let ts_ms = web
-                .message_timestamp
-                .and_then(|secs| i64::try_from(secs).ok())
-                .map_or(0, |secs| secs.saturating_mul(1000));
-            Some(SessionInput::Message(IncomingMessage {
+    let group_name = conversation
+        .name
+        .as_ref()
+        .or(conversation.display_name.as_ref())
+        .filter(|name| is_group && !name.is_empty())
+        .map(|name| {
+            SessionInput::Mutation(Mutation::ChatName {
                 account: account.clone(),
                 chat: chat.clone(),
-                chat_alt: None,
-                sender,
-                sender_alt: None,
-                id,
-                ts_ms,
-                from_me,
-                is_group,
-                display_name: web.push_name.clone().filter(|name| !name.is_empty()),
-                kind: content.kind,
-                text: content.text,
-                quoted_id: content.quoted_id,
-                media: content.media,
-                origin: Origin::History,
-                ephemeral_secs: web.ephemeral_duration.filter(|secs| *secs > 0),
-            }))
-        })
-        .collect()
+                name: name.clone(),
+            })
+        });
+    let messages = conversation.messages.iter().filter_map(|item| {
+        let web = item.message.as_option()?;
+        let key = web.key.as_option()?;
+        let id = key.id.clone().filter(|id| !id.is_empty())?;
+        let message = web.message.as_option()?;
+        if message.get_base_message().protocol_message.is_set() {
+            return None;
+        }
+        let from_me = key.from_me == Some(true);
+        let sender = if from_me {
+            own_jid(own, &chat)?
+        } else if is_group {
+            web.participant
+                .clone()
+                .or_else(|| key.participant.clone())?
+        } else {
+            chat.clone()
+        };
+        let content = read_content(message);
+        let ts_ms = web
+            .message_timestamp
+            .and_then(|secs| i64::try_from(secs).ok())
+            .map_or(0, |secs| secs.saturating_mul(1000));
+        Some(SessionInput::Message(IncomingMessage {
+            account: account.clone(),
+            chat: chat.clone(),
+            chat_alt: None,
+            sender,
+            sender_alt: None,
+            id,
+            ts_ms,
+            from_me,
+            is_group,
+            display_name: web.push_name.clone().filter(|name| !name.is_empty()),
+            kind: content.kind,
+            text: content.text,
+            quoted_id: content.quoted_id,
+            media: content.media,
+            origin: Origin::History,
+            ephemeral_secs: web.ephemeral_duration.filter(|secs| *secs > 0),
+        }))
+    });
+    group_name.into_iter().chain(messages).collect()
 }

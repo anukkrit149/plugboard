@@ -3,7 +3,11 @@
 //! their dedupe key, so a replay can't bring the content back.
 
 use crate::identity::canonical_person;
-use crate::ingest::{MutationOutcome, STATE_PRESENT, STATE_UNDECRYPTABLE, append_event};
+use crate::identity::normalize_jid;
+use crate::ingest::{
+    MAX_NAME_BYTES, MAX_TEXT_BYTES, MutationOutcome, STATE_PRESENT, STATE_UNDECRYPTABLE,
+    append_event, capped,
+};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
@@ -17,6 +21,9 @@ const EVENT_RETENTION_MS: i64 = 30 * DAY_MS;
 const AUDIT_RETENTION_MS: i64 = 365 * DAY_MS;
 const MEDIA_RETENTION_MS: i64 = 7 * DAY_MS;
 const OUTBOX_RETENTION_MS: i64 = 30 * DAY_MS;
+/// WhatsApp's shortest disappearing-message setting. A shorter value in a
+/// settings message is not genuine.
+const MIN_CHAT_TIMER_SECS: u32 = 86_400;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepReport {
@@ -33,31 +40,29 @@ pub(crate) fn checkpoint(conn: &Connection) {
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
-/// When `m` should disappear. An explicit timer wins. Otherwise a new delivery
-/// inherits the chat's last known timer, because the library can omit it on
-/// replay. History never inherits: it may predate the timer being turned on.
+/// When `m` should disappear. A message's own timer applies to that message
+/// only, so one sender can't shorten anyone else's messages. A replay can lose
+/// its timer, so offline and recovered deliveries inherit the chat's setting.
 pub(crate) fn effective_expiry(
     conn: &Connection,
     m: &IncomingMessage,
     canonical_chat: &str,
 ) -> Result<Option<i64>, StoreError> {
-    let account = m.account.as_str();
     let explicit = m.ephemeral_secs.filter(|secs| *secs > 0);
-    if explicit.is_some() && m.origin != Origin::History {
-        update_chat_timer(conn, account, canonical_chat, explicit)?;
-    }
-    let secs = match explicit {
-        Some(secs) => Some(secs),
-        None if m.origin == Origin::History => None,
-        None => conn
+    let secs = match (explicit, m.origin) {
+        (Some(secs), _) => Some(secs),
+        (None, Origin::Offline | Origin::Recovered) => conn
             .prepare_cached(
                 "SELECT disappearing_timer_s FROM chats
                  WHERE account = ?1 AND canonical_jid = ?2
                    AND disappearing_timer_s IS NOT NULL
                  LIMIT 1",
             )?
-            .query_row(params![account, canonical_chat], |r| r.get::<_, u32>(0))
+            .query_row(params![m.account.as_str(), canonical_chat], |r| {
+                r.get::<_, u32>(0)
+            })
             .optional()?,
+        (None, _) => None,
     };
     Ok(secs.map(|secs| m.ts_ms.saturating_add(i64::from(secs) * 1000)))
 }
@@ -231,7 +236,7 @@ fn edit(
             "UPDATE messages SET text = ?2, edited_ms = ?3
              WHERE id = ?1 AND text IS NOT ?2",
         )?
-        .execute(params![id, text, now_ms])?;
+        .execute(params![id, capped(text, MAX_TEXT_BYTES), now_ms])?;
     if changed == 0 {
         return Ok((MutationOutcome::default(), false));
     }
@@ -246,12 +251,34 @@ fn edit(
     ))
 }
 
+fn chat_name(
+    conn: &Connection,
+    account: &str,
+    chat: &str,
+    name: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let jid = normalize_jid(chat);
+    let name = capped(name, MAX_NAME_BYTES);
+    conn.prepare_cached(
+        "INSERT INTO chats (account, jid, canonical_jid, name, name_ms, is_group)
+         VALUES (?1, ?2, ?2, ?3, ?4, ?5)
+         ON CONFLICT (account, jid) DO UPDATE SET
+             name = excluded.name, name_ms = excluded.name_ms",
+    )?
+    .execute(params![account, jid, name, now_ms, jid.ends_with("@g.us")])?;
+    Ok(())
+}
+
 fn chat_timer(
     conn: &Connection,
     account: &str,
     chat: &str,
     secs: Option<u32>,
 ) -> Result<(), StoreError> {
+    if secs.is_some_and(|secs| secs > 0 && secs < MIN_CHAT_TIMER_SECS) {
+        return Ok(());
+    }
     let secs = secs.filter(|secs| *secs > 0);
     let canonical = canonical_person(conn, account, chat)?;
     conn.prepare_cached(
@@ -262,7 +289,7 @@ fn chat_timer(
     )?
     .execute(params![
         account,
-        crate::identity::normalize_jid(chat),
+        normalize_jid(chat),
         canonical,
         chat.ends_with("@g.us"),
         secs,
@@ -305,6 +332,14 @@ pub(crate) fn apply_mutation_in(
             secs,
         } => {
             chat_timer(conn, account.as_str(), chat, *secs)?;
+            Ok((MutationOutcome::default(), false))
+        }
+        Mutation::ChatName {
+            account,
+            chat,
+            name,
+        } => {
+            chat_name(conn, account.as_str(), chat, name, now_ms)?;
             Ok((MutationOutcome::default(), false))
         }
     }
@@ -370,6 +405,32 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// A file already downloaded for this message and grant.
+    pub fn media_file_for(
+        &self,
+        message_rowid: i64,
+        grant_id: i64,
+    ) -> Result<Option<PathBuf>, StoreError> {
+        let path: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT path FROM media_files WHERE message_id = ?1 AND grant_id = ?2 LIMIT 1",
+            )?
+            .query_row(params![message_rowid, grant_id], |r| r.get(0))
+            .optional()?;
+        Ok(path.map(PathBuf::from))
+    }
+
+    /// Every tracked media file, to find orphans after a crash.
+    pub fn all_media_paths(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let paths: Vec<String> = self
+            .conn
+            .prepare_cached("SELECT path FROM media_files")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(paths.into_iter().map(PathBuf::from).collect())
     }
 
     /// Expires due messages and applies retention. The caller deletes

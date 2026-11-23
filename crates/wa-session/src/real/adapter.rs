@@ -1,18 +1,18 @@
 //! Runs one WhatsApp account on `whatsapp-rust`.
 
-use super::map::{OwnIdentity, map_history, map_undecryptable, map_with_origin};
+use super::map::{OwnIdentity, is_admin_revoke, map_history, map_undecryptable, map_with_origin};
 use crate::traits::{
     PairingEvent, SendFailure, SentMessage, SessionError, SessionExit, SessionFactory, SessionSink,
     WhatsAppSession,
 };
 use async_trait::async_trait;
 use std::fs::{DirBuilder, OpenOptions};
-use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use wa_domain::{AccountLabel, AccountStatus, MediaMeta, Origin, SessionInput};
 use whatsapp_rust::InboundDurabilityHook;
 use whatsapp_rust::buffa::Message as _;
@@ -20,6 +20,7 @@ use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LazyHistorySync};
+use whatsapp_rust::wacore_binary::JidExt;
 
 /// Largest media file the daemon will download.
 const MAX_MEDIA_BYTES: u64 = 100 * 1024 * 1024;
@@ -27,6 +28,28 @@ const MAX_MEDIA_BYTES: u64 = 100 * 1024 * 1024;
 const HISTORY_BATCH: usize = 500;
 /// Used when the server reports a ban without saying how long it lasts.
 const DEFAULT_BAN_MS: i64 = 3_600_000;
+/// Status and terminal events are processed in order from this mailbox.
+const EVENT_MAILBOX: usize = 4096;
+const SOCKET_READY_WAIT: Duration = Duration::from_secs(15);
+/// The only library events this adapter uses.
+const EVENT_KINDS: [EventKind; 16] = [
+    EventKind::Connected,
+    EventKind::Disconnected,
+    EventKind::PairingQrCode,
+    EventKind::PairingCode,
+    EventKind::PairingCodeError,
+    EventKind::PairingQrCodesExhausted,
+    EventKind::PairSuccess,
+    EventKind::PairError,
+    EventKind::Messages,
+    EventKind::UndecryptableMessage,
+    EventKind::HistorySync,
+    EventKind::LoggedOut,
+    EventKind::TemporaryBan,
+    EventKind::ConnectFailure,
+    EventKind::ClientOutdated,
+    EventKind::StreamReplaced,
+];
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -59,6 +82,8 @@ struct Context {
     account: AccountLabel,
     sink: Arc<dyn SessionSink>,
     terminal: Arc<Mutex<Option<SessionExit>>>,
+    /// History runs off the ordered event path, one chunk at a time.
+    history: Arc<Semaphore>,
 }
 
 impl Context {
@@ -89,6 +114,69 @@ impl Context {
     }
 }
 
+/// Commits an admin's delete only after group metadata confirms the sender is
+/// an admin. If that can't be confirmed, the message is kept: a forged delete
+/// must not be able to destroy someone else's message.
+async fn verify_admin_revoke(
+    account: AccountLabel,
+    sink: Arc<dyn SessionSink>,
+    client: Arc<Client>,
+    message: InboundMessage,
+) {
+    let info = Arc::clone(&message.info);
+    let Ok(metadata) = client.groups().fetch_metadata(&info.source.chat).await else {
+        tracing::warn!(
+            account = account.as_str(),
+            "could not verify an admin delete"
+        );
+        return;
+    };
+    let sender = &info.source.sender;
+    let alt = info.source.sender_alt.as_ref();
+    let is_admin = metadata.participants.iter().any(|p| {
+        p.is_admin()
+            && [Some(&p.jid), p.phone_number.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|known| {
+                    known.is_same_user_as(sender)
+                        || alt.is_some_and(|alt| known.is_same_user_as(alt))
+                })
+    });
+    if !is_admin {
+        tracing::warn!(account = account.as_str(), "ignored an unauthorized delete");
+        return;
+    }
+    let input = map_with_origin(&account, &message, Origin::Live);
+    if sink.on_batch(vec![input]).await.is_err() {
+        tracing::warn!(account = account.as_str(), "message commit failed");
+    }
+}
+
+/// Splits off admin deletes, which are verified on their own task because a
+/// durability hook must not wait on a network request.
+fn hold_admin_revokes(
+    account: &AccountLabel,
+    sink: &Arc<dyn SessionSink>,
+    client: &Arc<Client>,
+    batch: &[InboundMessage],
+) -> Vec<InboundMessage> {
+    let mut rest = Vec::with_capacity(batch.len());
+    for message in batch {
+        if is_admin_revoke(message) {
+            tokio::spawn(verify_admin_revoke(
+                account.clone(),
+                Arc::clone(sink),
+                Arc::clone(client),
+                message.clone(),
+            ));
+        } else {
+            rest.push(message.clone());
+        }
+    }
+    rest
+}
+
 struct Hook {
     account: AccountLabel,
     sink: Arc<dyn SessionSink>,
@@ -98,20 +186,21 @@ struct Hook {
 impl InboundDurabilityHook for Hook {
     async fn on_messages(
         &self,
-        _client: Arc<Client>,
+        client: Arc<Client>,
         batch: &[InboundMessage],
     ) -> anyhow::Result<()> {
-        let inputs: Vec<SessionInput> = batch
-            .iter()
-            .map(|m| {
-                let origin = if m.info.is_offline {
-                    Origin::Offline
-                } else {
-                    Origin::Live
-                };
-                map_with_origin(&self.account, m, origin)
-            })
-            .collect();
+        let inputs: Vec<SessionInput> =
+            hold_admin_revokes(&self.account, &self.sink, &client, batch)
+                .iter()
+                .map(|m| {
+                    let origin = if m.info.is_offline {
+                        Origin::Offline
+                    } else {
+                        Origin::Live
+                    };
+                    map_with_origin(&self.account, m, origin)
+                })
+                .collect();
         if inputs
             .iter()
             .all(|input| matches!(input, SessionInput::Ignored))
@@ -177,7 +266,8 @@ async fn handle_event(ctx: Arc<Context>, event: Arc<Event>, client: Arc<Client>)
                 BatchOrigin::Live => Origin::Recovered,
                 BatchOrigin::OfflineDrain => Origin::Offline,
             };
-            let inputs = batch
+            let messages: Vec<InboundMessage> = batch.iter().cloned().collect();
+            let inputs = hold_admin_revokes(&ctx.account, &ctx.sink, &client, &messages)
                 .iter()
                 .map(|m| map_with_origin(&ctx.account, m, origin))
                 .collect();
@@ -187,7 +277,16 @@ async fn handle_event(ctx: Arc<Context>, event: Arc<Event>, client: Arc<Client>)
             ctx.commit(vec![map_undecryptable(&ctx.account, &message.info)])
                 .await;
         }
-        Event::HistorySync(lazy) => ingest_history(&ctx, &client, (**lazy).clone()).await,
+        // Off the ordered path, so a large sync can't delay a logout or a ban.
+        Event::HistorySync(lazy) => {
+            let (ctx, client, lazy) = (Arc::clone(&ctx), Arc::clone(&client), (**lazy).clone());
+            tokio::spawn(async move {
+                let Ok(_turn) = Arc::clone(&ctx.history).acquire_owned().await else {
+                    return;
+                };
+                ingest_history(&ctx, &client, lazy).await;
+            });
+        }
         Event::LoggedOut(_) => ctx.end(&client, SessionExit::LoggedOut),
         Event::TemporaryBan(ban) => {
             let until_ms = now_ms().saturating_add(ban.expire.num_milliseconds());
@@ -249,6 +348,7 @@ impl WhatsAppSession for RealSession {
             account: self.account.clone(),
             sink: Arc::clone(&sink),
             terminal: Arc::clone(&self.terminal),
+            history: Arc::new(Semaphore::new(1)),
         });
         let built = Bot::builder()
             .with_backend(store)
@@ -256,7 +356,12 @@ impl WhatsAppSession for RealSession {
                 account: self.account.clone(),
                 sink,
             })
-            .on_event(move |event, client| handle_event(Arc::clone(&ctx), event, client))
+            .with_event_delivery(EventDelivery::Ordered {
+                capacity: EVENT_MAILBOX,
+            })
+            .on_event_for(&EVENT_KINDS, move |event, client| {
+                handle_event(Arc::clone(&ctx), event, client)
+            })
             .build()
             .await;
         let bot = match built {
@@ -306,29 +411,39 @@ impl WhatsAppSession for RealSession {
         let message = wa::Message::decode_from_slice(&media.media_ref)
             .map_err(|_| SessionError::Failed("invalid media reference".to_owned()))?;
         let limits = DownloadLimits::new(MAX_MEDIA_BYTES + 1024, MAX_MEDIA_BYTES);
-        let result = if let Some(m) = message.image_message.as_option() {
-            client.download(m, limits).await
-        } else if let Some(m) = message.video_message.as_option() {
-            client.download(m, limits).await
-        } else if let Some(m) = message.audio_message.as_option() {
-            client.download(m, limits).await
-        } else if let Some(m) = message.document_message.as_option() {
-            client.download(m, limits).await
-        } else if let Some(m) = message.sticker_message.as_option() {
-            client.download(m, limits).await
-        } else {
-            return Err(SessionError::Unsupported);
-        };
-        let bytes = result.map_err(|_| SessionError::Failed("media download failed".to_owned()))?;
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(dest)
             .map_err(|_| SessionError::Failed("cannot create media file".to_owned()))?;
-        file.write_all(&bytes)
-            .map_err(|_| SessionError::Failed("cannot write media file".to_owned()))?;
-        Ok(bytes.len() as u64)
+        // Streams to disk on the blocking pool, so a large file isn't held in memory.
+        let result = if let Some(m) = message.image_message.as_option() {
+            client.download_to_writer(m, file, limits).await
+        } else if let Some(m) = message.video_message.as_option() {
+            client.download_to_writer(m, file, limits).await
+        } else if let Some(m) = message.audio_message.as_option() {
+            client.download_to_writer(m, file, limits).await
+        } else if let Some(m) = message.document_message.as_option() {
+            client.download_to_writer(m, file, limits).await
+        } else if let Some(m) = message.sticker_message.as_option() {
+            client.download_to_writer(m, file, limits).await
+        } else {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(SessionError::Unsupported);
+        };
+        match result {
+            Ok(file) => file
+                .metadata()
+                .map(|meta| meta.len())
+                .map_err(|_| SessionError::Failed("cannot read media file".to_owned())),
+            Err(_) => {
+                let _ = std::fs::remove_file(dest);
+                Err(SessionError::Failed("media download failed".to_owned()))
+            }
+        }
     }
 
     async fn start_pair_code(&self, phone: &str) -> Result<(), SessionError> {
@@ -337,6 +452,10 @@ impl WhatsAppSession for RealSession {
             phone_number: phone.to_owned(),
             ..PairCodeOptions::default()
         };
+        client
+            .wait_for_socket_ready(SOCKET_READY_WAIT)
+            .await
+            .map_err(|_| SessionError::NotConnected)?;
         // The code itself arrives through `Event::PairingCode`.
         client
             .pair_with_code(options)
@@ -360,5 +479,15 @@ impl WhatsAppSession for RealSession {
         if let Some(client) = self.current() {
             let _ = client.shutdown().await;
         }
+    }
+
+    fn own_jid(&self, chat: &str) -> Option<String> {
+        let client = self.current()?;
+        let (preferred, other) = if chat.ends_with("@lid") {
+            (client.lid(), client.pn())
+        } else {
+            (client.pn(), client.lid())
+        };
+        preferred.or(other).map(|jid| jid.to_string())
     }
 }

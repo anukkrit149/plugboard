@@ -125,13 +125,29 @@ impl Store {
             .collect::<Result<_, _>>()?)
     }
 
-    /// Revokes the project's active grant. Returns whether one was active.
+    /// Revokes the project's active grant and denies its held sends. Returns
+    /// whether one was active.
     pub fn revoke_grant(&mut self, project: &str, now_ms: i64) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE outbox SET state = 'denied', text = NULL, updated_ms = ?2
+             WHERE state = 'pending' AND grant_id IN
+                 (SELECT id FROM grants WHERE project = ?1 AND revoked_ms IS NULL)",
+            params![project, now_ms],
+        )?;
+        let changed = tx.execute(
             "UPDATE grants SET revoked_ms = ?2 WHERE project = ?1 AND revoked_ms IS NULL",
             params![project, now_ms],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// The grant with this ID, if it has not been revoked.
+    pub fn active_grant(&self, id: i64) -> Result<Option<Grant>, StoreError> {
+        self.load_grant("id = ?1", &id.to_string())
     }
 
     fn load_grant(&self, condition: &str, value: &str) -> Result<Option<Grant>, StoreError> {

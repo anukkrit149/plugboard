@@ -28,7 +28,7 @@ pub use outbox::OutboxItem;
 pub use paths::Paths;
 pub use queries::Page;
 pub use schema::Store;
-pub use subscriptions::{EventBatch, SubscriptionInfo};
+pub use subscriptions::{EventBatch, Peek, SubscriptionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
