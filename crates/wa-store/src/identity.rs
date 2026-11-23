@@ -4,9 +4,11 @@
 //! device-free wire JID before that. Only LID-keyed rows ever move, so learning
 //! a mapping twice changes nothing.
 
+use crate::deletion::{checkpoint, take_media};
 use crate::ingest::{STATE_PRESENT, STATE_UNDECRYPTABLE, STATE_VIEW_ONCE, append_event};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::PathBuf;
 use wa_domain::{AccountLabel, Seq};
 
 const PN_SERVER: &str = "s.whatsapp.net";
@@ -14,7 +16,7 @@ const LID_SERVER: &str = "lid";
 /// States that must stay content-free, so a merge can never restore content.
 const TOMBSTONE_STATES: [&str; 3] = ["revoked", "expired", "view_once"];
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeReport {
     /// Surviving rows whose canonical chat or sender changed.
     pub rewritten: usize,
@@ -22,6 +24,8 @@ pub struct MergeReport {
     pub merged_duplicates: usize,
     /// Highest event seq this merge created or retyped, for waking subscribers.
     pub latest_seq: Option<Seq>,
+    /// Files of rows a merge turned into tombstones, for deletion after commit.
+    pub purged_media: Vec<PathBuf>,
 }
 
 /// Events merges changed, so the caller can report them and wake subscribers.
@@ -29,6 +33,7 @@ pub struct MergeReport {
 pub(crate) struct MergeEvents {
     pub(crate) appended: Vec<Seq>,
     pub(crate) retyped: Vec<Seq>,
+    pub(crate) purged: Vec<PathBuf>,
 }
 
 impl MergeEvents {
@@ -337,6 +342,10 @@ fn merge_rows(
         )?;
     }
 
+    if is_tombstone(final_state) {
+        events.purged.extend(take_media(conn, keep)?);
+    }
+
     let undecryptable = |state: &str| i64::from(state == STATE_UNDECRYPTABLE);
     let removed =
         undecryptable(&kept.state) + undecryptable(&lost.state) - undecryptable(final_state);
@@ -381,7 +390,11 @@ impl Store {
         let mut events = MergeEvents::default();
         let mut report = link(&tx, a.as_str(), &phone, &lid, now_ms, &mut events)?;
         report.latest_seq = events.latest();
+        report.purged_media = std::mem::take(&mut events.purged);
         tx.commit()?;
+        if !report.purged_media.is_empty() {
+            checkpoint(&self.conn);
+        }
         Ok(report)
     }
 

@@ -2,6 +2,7 @@
 //! commits, so a batch either lands whole or not at all. A redelivery never adds
 //! a second copy; it can only fill an undecryptable placeholder.
 
+use crate::deletion::{STATE_EXPIRED, apply_mutation_in, checkpoint, effective_expiry};
 use crate::identity::{MergeEvents, canonical_person, learn_from_alt, normalize_jid};
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -61,15 +62,6 @@ fn origin_str(origin: Origin) -> &'static str {
         Origin::History => "history",
         Origin::Recovered => "recovered",
     }
-}
-
-/// Task 6 implements this. It runs inside the caller's transaction.
-fn apply_mutation_in(
-    _conn: &Connection,
-    _m: &Mutation,
-    _now_ms: i64,
-) -> Result<MutationOutcome, StoreError> {
-    Ok(MutationOutcome::default())
 }
 
 fn upsert_chat(
@@ -163,10 +155,15 @@ fn store_message(
     upsert_chat(conn, m, &canonical_chat)?;
     upsert_contact(conn, m)?;
 
-    let state = match m.kind {
-        MessageKind::ViewOnce => STATE_VIEW_ONCE,
-        MessageKind::Undecryptable => STATE_UNDECRYPTABLE,
-        _ => STATE_PRESENT,
+    let expires_at = effective_expiry(conn, m, &canonical_chat)?;
+    let state = if expires_at.is_some_and(|at| at <= now_ms) {
+        STATE_EXPIRED
+    } else {
+        match m.kind {
+            MessageKind::ViewOnce => STATE_VIEW_ONCE,
+            MessageKind::Undecryptable => STATE_UNDECRYPTABLE,
+            _ => STATE_PRESENT,
+        }
     };
     let has_content = state == STATE_PRESENT;
     let media = m.media.as_ref().filter(|_| has_content);
@@ -181,9 +178,9 @@ fn store_message(
         .prepare_cached(
             "INSERT INTO messages (account, canonical_chat, canonical_sender, msg_id, wire_chat,
                  wire_chat_alt, wire_sender, wire_sender_alt, ts_ms, from_me, kind, state, text,
-                 quoted_id, media_mime, media_size, media_ref, origin)
+                 quoted_id, media_mime, media_size, media_ref, origin, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18)
+                 ?18, ?19)
              ON CONFLICT (account, canonical_chat, canonical_sender, msg_id) DO NOTHING
              RETURNING id",
         )?
@@ -207,11 +204,25 @@ fn store_message(
                 media_size,
                 media.map(|x| x.media_ref.as_slice()),
                 origin_str(m.origin),
+                expires_at,
             ],
             |r| r.get(0),
         )
         .optional()?;
     let Some(row) = row else {
+        // A replay can supply a timer the first delivery lacked, but never
+        // clears or moves one already stored.
+        if let Some(at) = expires_at {
+            conn.prepare_cached(
+                "UPDATE messages SET expires_at = ?5
+                 WHERE account = ?1 AND canonical_chat = ?2 AND canonical_sender = ?3
+                   AND msg_id = ?4 AND expires_at IS NULL",
+            )?
+            .execute(params![account, canonical_chat, canonical_sender, m.id, at])?;
+        }
+        if state == STATE_EXPIRED {
+            return Ok(Stored::Duplicate);
+        }
         // A message first seen through history sync was never announced, so its
         // first real delivery is. Moving the origin keeps this idempotent even
         // after retention removes the event.
@@ -257,6 +268,7 @@ fn store_message(
                      media_mime = ?9, media_size = ?10, media_ref = ?11
                  WHERE account = ?1 AND canonical_chat = ?2 AND canonical_sender = ?3
                    AND msg_id = ?4 AND state = 'undecryptable'
+                   AND (expires_at IS NULL OR expires_at > ?12)
                  RETURNING id",
             )?
             .query_row(
@@ -272,6 +284,7 @@ fn store_message(
                     media.map(|x| x.mime.as_str()),
                     media_size,
                     media.map(|x| x.media_ref.as_slice()),
+                    now_ms,
                 ],
                 |r| r.get(0),
             )
@@ -320,7 +333,7 @@ fn store_message(
         )?
         .execute([account])?;
     }
-    if m.origin == Origin::History {
+    if m.origin == Origin::History || state == STATE_EXPIRED {
         return Ok(Stored::Written(None));
     }
     let seq = append_event(conn, account, "message.received", row, now_ms)?;
@@ -346,7 +359,8 @@ pub(crate) fn append_event(
 }
 
 impl Store {
-    /// Applies one mutation in its own transaction. A no-op until Task 6.
+    /// Applies one mutation in its own transaction. The caller deletes
+    /// `purged_media` after this returns.
     pub fn apply_mutation(
         &mut self,
         m: &Mutation,
@@ -355,8 +369,11 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = apply_mutation_in(&tx, m, now_ms)?;
+        let (outcome, purged) = apply_mutation_in(&tx, m, now_ms)?;
         tx.commit()?;
+        if purged {
+            checkpoint(&self.conn);
+        }
         Ok(outcome)
     }
 
@@ -374,6 +391,7 @@ impl Store {
         let mut added = Vec::new();
         let mut mutation_seq = None;
         let mut merges = MergeEvents::default();
+        let mut purged = false;
         for input in batch {
             match input {
                 SessionInput::Message(m) => match store_message(&tx, m, now_ms, &mut merges)? {
@@ -382,7 +400,8 @@ impl Store {
                     Stored::Duplicate => outcome.duplicates += 1,
                 },
                 SessionInput::Mutation(m) => {
-                    let applied = apply_mutation_in(&tx, m, now_ms)?;
+                    let (applied, removed) = apply_mutation_in(&tx, m, now_ms)?;
+                    purged |= removed;
                     mutation_seq = mutation_seq.max(applied.seq);
                     outcome.purged_media.extend(applied.purged_media);
                 }
@@ -411,7 +430,12 @@ impl Store {
             .max()
             .max(mutation_seq)
             .max(merges.latest());
+        purged |= !merges.purged.is_empty();
+        outcome.purged_media.append(&mut merges.purged);
         tx.commit()?;
+        if purged {
+            checkpoint(&self.conn);
+        }
         Ok(outcome)
     }
 }

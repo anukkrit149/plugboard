@@ -866,6 +866,7 @@ fn merge_keeps_earliest_when_phone_row_came_first() {
             rewritten: 0,
             merged_duplicates: 1,
             latest_seq: None,
+            purged_media: Vec::new(),
         }
     );
     assert_eq!(single_message_seq(&dir, "m1"), a);
@@ -886,6 +887,7 @@ fn learn_identity_is_idempotent() {
             rewritten: 0,
             merged_duplicates: 0,
             latest_seq: None,
+            purged_media: Vec::new(),
         }
     );
     assert_eq!(single_message_seq(&dir, "m1"), a);
@@ -921,6 +923,7 @@ fn merge_handles_group_where_only_sender_changes() {
             rewritten: 2,
             merged_duplicates: 1,
             latest_seq: None,
+            purged_media: Vec::new(),
         }
     );
     assert_eq!(single_message_seq(&dir, "m1"), a);
@@ -1204,6 +1207,7 @@ fn merge_retypes_the_readable_event_when_the_placeholder_came_first() {
             rewritten: 1,
             merged_duplicates: 1,
             latest_seq: Some(second),
+            purged_media: Vec::new(),
         }
     );
     let expected = vec![received(first), updated(second)];
@@ -1586,6 +1590,7 @@ fn conflicting_mapping_keeps_the_first_and_never_blocks_ingest() {
                 rewritten: 0,
                 merged_duplicates: 0,
                 latest_seq: None,
+                purged_media: Vec::new(),
             }
         );
     }
@@ -1783,30 +1788,6 @@ fn conflicting_mapping_never_expands_a_lid_allowlist() {
 }
 
 // ---- mutations ----
-
-#[test]
-fn mutation_is_a_no_op_for_now() {
-    let (dir, mut s) = setup();
-    s.ingest_batch(&[live("m1")], 1).unwrap();
-    let revoke = Mutation::Revoke {
-        account: work(),
-        chat: PN.to_owned(),
-        sender: PN.to_owned(),
-        target_id: "m1".to_owned(),
-    };
-    assert_eq!(
-        s.apply_mutation(&revoke, 2).unwrap(),
-        MutationOutcome::default()
-    );
-    let out = s
-        .ingest_batch(&[SessionInput::Mutation(revoke)], 3)
-        .unwrap();
-    assert!(out.inserted.is_empty());
-    assert!(out.purged_media.is_empty());
-    assert_eq!(out.latest_seq, None);
-    assert_eq!((messages(&dir), events(&dir)), (1, 1));
-    assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
-}
 
 fn view_once(id: &str, jid: &str) -> SessionInput {
     input(IncomingMessage {

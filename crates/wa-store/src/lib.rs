@@ -6,6 +6,7 @@
 
 mod accounts;
 mod audit;
+mod deletion;
 mod grants;
 mod handle;
 mod identity;
@@ -16,6 +17,7 @@ mod schema;
 
 pub use accounts::AccountRow;
 pub use audit::AuditEntry;
+pub use deletion::SweepReport;
 pub use handle::StoreHandle;
 pub use identity::MergeReport;
 pub use ingest::{IngestOutcome, MutationOutcome};
