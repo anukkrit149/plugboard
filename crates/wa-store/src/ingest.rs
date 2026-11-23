@@ -153,6 +153,8 @@ fn store_message(
     let media = m.media.as_ref().filter(|_| has_content);
     // The length comes from the sender; an absurd value must not fail the batch.
     let media_size = media.map(|x| i64::try_from(x.size).unwrap_or(i64::MAX));
+    let text = m.text.as_deref().filter(|_| has_content);
+    let quoted_id = m.quoted_id.as_deref().filter(|_| has_content);
 
     // ON CONFLICT on the dedupe key, not OR IGNORE, so other constraint
     // failures still abort the batch.
@@ -180,8 +182,8 @@ fn store_message(
                 m.from_me,
                 kind_str(m.kind),
                 state,
-                m.text.as_deref().filter(|_| has_content),
-                m.quoted_id.as_deref().filter(|_| has_content),
+                text,
+                quoted_id,
                 media.map(|x| x.mime.as_str()),
                 media_size,
                 media.map(|x| x.media_ref.as_slice()),
@@ -191,6 +193,38 @@ fn store_message(
         )
         .optional()?;
     let Some(row) = row else {
+        // A retry can decrypt what the first delivery couldn't. Only a
+        // placeholder is filled: stored content and tombstones never change on
+        // replay. The original event stays, and reads the row's new content.
+        if state != STATE_UNDECRYPTABLE {
+            let filled = conn
+                .prepare_cached(
+                    "UPDATE messages SET state = ?5, kind = ?6, text = ?7, quoted_id = ?8,
+                         media_mime = ?9, media_size = ?10, media_ref = ?11
+                     WHERE account = ?1 AND canonical_chat = ?2 AND canonical_sender = ?3
+                       AND msg_id = ?4 AND state = 'undecryptable'",
+                )?
+                .execute(params![
+                    account,
+                    canonical_chat,
+                    canonical_sender,
+                    m.id,
+                    state,
+                    kind_str(m.kind),
+                    text,
+                    quoted_id,
+                    media.map(|x| x.mime.as_str()),
+                    media_size,
+                    media.map(|x| x.media_ref.as_slice()),
+                ])?;
+            if filled > 0 {
+                conn.prepare_cached(
+                    "UPDATE accounts SET undecryptable = max(undecryptable - 1, 0)
+                     WHERE label = ?1",
+                )?
+                .execute([account])?;
+            }
+        }
         return Ok(Stored::Duplicate);
     };
 

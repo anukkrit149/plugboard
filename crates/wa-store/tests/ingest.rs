@@ -278,6 +278,107 @@ fn ignored_input_is_not_stored() {
     assert_eq!(out.duplicates, 0);
     assert_eq!((messages(&dir), events(&dir)), (0, 0));
     assert_eq!(count(&dir, "SELECT count(*) FROM chats"), 0);
+
+    // Ignored inputs don't disturb real messages around them.
+    let mixed = [SessionInput::Ignored, live("m1"), SessionInput::Ignored];
+    let out = s.ingest_batch(&mixed, 2).unwrap();
+    assert_eq!((out.inserted.len(), out.duplicates), (1, 0));
+    assert_eq!((messages(&dir), events(&dir)), (1, 1));
+}
+
+#[test]
+fn decrypted_redelivery_fills_the_placeholder() {
+    let (dir, mut s) = setup();
+    let placeholder = input(IncomingMessage {
+        kind: MessageKind::Undecryptable,
+        text: None,
+        ..msg("m1", LID, LID)
+    });
+    let first = s.ingest_batch(&[placeholder], 1).unwrap().inserted[0];
+    assert_eq!(undecryptable(&s), 1);
+    s.learn_identity(&work(), PN, LID).unwrap();
+
+    let decrypted = input(IncomingMessage {
+        kind: MessageKind::Image,
+        quoted_id: Some("q1".to_owned()),
+        media: Some(media()),
+        ..msg("m1", PN, PN)
+    });
+    let out = s.ingest_batch(&[decrypted], 2).unwrap();
+
+    assert_eq!((out.inserted.len(), out.duplicates), (0, 1));
+    assert_eq!(out.latest_seq, None);
+    assert_eq!(single_message_seq(&dir, "m1"), first);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+    assert_eq!(column::<String>(&dir, "kind", "m1"), "image");
+    assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
+    assert_eq!(column::<String>(&dir, "quoted_id", "m1"), "q1");
+    assert_eq!(column::<Vec<u8>>(&dir, "media_ref", "m1"), vec![1, 2, 3]);
+    assert_eq!(column::<String>(&dir, "wire_sender", "m1"), LID);
+    assert_eq!(undecryptable(&s), 0);
+    assert_eq!(fts_hits(&dir, "needle"), 1);
+    assert_fts_consistent(&dir);
+}
+
+#[test]
+fn decrypted_view_once_redelivery_stays_content_free() {
+    let (dir, mut s) = setup();
+    let placeholder = input(IncomingMessage {
+        kind: MessageKind::Undecryptable,
+        ..msg("m1", PN, PN)
+    });
+    s.ingest_batch(&[placeholder], 1).unwrap();
+    let view_once = input(IncomingMessage {
+        kind: MessageKind::ViewOnce,
+        text: Some("secretcaption".to_owned()),
+        media: Some(media()),
+        ..msg("m1", PN, PN)
+    });
+    s.ingest_batch(&[view_once], 2).unwrap();
+
+    assert_eq!(column::<String>(&dir, "state", "m1"), "view_once");
+    assert_eq!(column::<Option<String>>(&dir, "text", "m1"), None);
+    assert_eq!(column::<Option<Vec<u8>>>(&dir, "media_ref", "m1"), None);
+    assert_eq!(fts_hits(&dir, "secretcaption"), 0);
+    assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn redelivery_never_rewrites_stored_content_or_tombstones() {
+    for stored in ["present", "revoked", "expired", "view_once"] {
+        let (dir, mut s) = setup();
+        s.ingest_batch(&[live("m1")], 1).unwrap();
+        if stored != "present" {
+            db(&dir)
+                .execute("UPDATE messages SET state = ?1, text = NULL", [stored])
+                .unwrap();
+        }
+        let before: Option<String> = column(&dir, "text", "m1");
+        let replay = input(IncomingMessage {
+            text: Some("replayedword".to_owned()),
+            ..msg("m1", PN, PN)
+        });
+        let out = s.ingest_batch(&[replay], 2).unwrap();
+
+        assert_eq!(out.duplicates, 1, "{stored}");
+        assert_eq!(column::<String>(&dir, "state", "m1"), stored);
+        assert_eq!(column::<Option<String>>(&dir, "text", "m1"), before);
+        assert_eq!(fts_hits(&dir, "replayedword"), 0, "{stored}");
+    }
+}
+
+#[test]
+fn undecryptable_redelivery_leaves_a_placeholder_alone() {
+    let (dir, mut s) = setup();
+    let placeholder = input(IncomingMessage {
+        kind: MessageKind::Undecryptable,
+        ..msg("m1", PN, PN)
+    });
+    s.ingest_batch(std::slice::from_ref(&placeholder), 1)
+        .unwrap();
+    s.ingest_batch(&[placeholder], 2).unwrap();
+    assert_eq!(column::<String>(&dir, "state", "m1"), "undecryptable");
+    assert_eq!(undecryptable(&s), 1);
 }
 
 #[test]
