@@ -690,6 +690,16 @@ impl Service {
                 self.audit_admin("grant.create", None, Some(grant.id)).await;
                 Ok(json!({ "grant_id": grant.id, "token": token }))
             }
+            AdminRequest::RotateGrant { project } => {
+                self.confirm_owner("reissue a project's WhatsApp access")
+                    .await?;
+                let (grant, token) = store
+                    .call(move |s| s.rotate_grant(&project))
+                    .await
+                    .map_err(store_error)?;
+                self.audit_admin("grant.rotate", None, Some(grant.id)).await;
+                Ok(json!({ "grant_id": grant.id, "token": token }))
+            }
             AdminRequest::Disconnect { project } => self.disconnect(project).await,
             AdminRequest::Status => {
                 let rows = store

@@ -99,6 +99,32 @@ impl Store {
         self.load_grant("project = ?1", project)
     }
 
+    /// Replaces the active grant's token, returning the new one. Any bridge using
+    /// the old token stops working.
+    pub fn rotate_grant(&mut self, project: &str) -> Result<(Grant, String), StoreError> {
+        let grant = self
+            .grant_for_project(project)?
+            .ok_or(StoreError::NotFound)?;
+        let token = new_token()?;
+        let changed = self.conn.execute(
+            "UPDATE grants SET token_hash = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
+            params![grant.id, sha256_hex(&token)],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok((grant, token))
+    }
+
+    /// Projects that currently have an active grant.
+    pub fn active_projects(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT project FROM grants WHERE revoked_ms IS NULL ORDER BY project")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Revokes the project's active grant. Returns whether one was active.
     pub fn revoke_grant(&mut self, project: &str, now_ms: i64) -> Result<bool, StoreError> {
         let changed = self.conn.execute(

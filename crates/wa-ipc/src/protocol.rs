@@ -170,6 +170,10 @@ pub enum AdminRequest {
         accounts: Vec<AccountLabel>,
         allow_send: bool,
     },
+    /// Issues a new token for the project's grant, for re-registration.
+    RotateGrant {
+        project: String,
+    },
     Disconnect {
         project: String,
     },

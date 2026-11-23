@@ -1,0 +1,296 @@
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use wa_daemon::{DaemonDeps, DaemonServer, FakeOwnerAuth, RecordingNotifier, SystemClock};
+use wa_domain::{AccountLabel, AccountStatus, IncomingMessage, MessageKind, Origin, SessionInput};
+use wa_ipc::{AdminRequest, BridgeRequest, IpcClient, Role};
+use wa_mcp::cli::{
+    DoctorFacts, InstallEnv, RecordingRunner, allowlist_warning, channel_command, connect_command,
+    connect_warning, doctor_report, file_subscriber, install, plist, print_snippet, render_status,
+    sanitize, uninstall,
+};
+use wa_session::FakeSessionFactory;
+use wa_store::{Paths, Store};
+
+fn env(dir: &tempfile::TempDir) -> InstallEnv {
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let exe = dir.path().join("built-wa-mcp");
+    std::fs::write(&exe, b"binary").unwrap();
+    let paths = Paths::under(dir.path().join("data"));
+    paths.ensure().unwrap();
+    InstallEnv {
+        home,
+        uid: 501,
+        exe,
+        paths,
+    }
+}
+
+fn commands(runner: &RecordingRunner, program: &str) -> Vec<Vec<String>> {
+    runner
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] == program)
+        .collect()
+}
+
+#[test]
+fn plist_uses_label_runatload_keepalive_and_absolute_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let text = plist(&e);
+    assert!(text.contains("<string>local.wa-mcp.daemon</string>"));
+    assert!(text.contains("<key>RunAtLoad</key><true/>"));
+    assert!(text.contains("<key>KeepAlive</key><true/>"));
+    assert!(text.contains(&format!("<string>{}</string>", e.binary().display())));
+    assert!(e.binary().is_absolute());
+    assert!(text.contains("<string>daemon</string>"));
+}
+
+#[test]
+fn plist_escapes_xml_in_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = env(&dir);
+    e.home = PathBuf::from("/Users/a&b");
+    assert!(plist(&e).contains("/Users/a&amp;b/.local/bin/wa-mcp"));
+}
+
+#[test]
+fn install_is_idempotent_and_registers_no_mcp_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let runner = RecordingRunner::default();
+    install(&runner, &e).unwrap();
+    install(&runner, &e).unwrap();
+    assert_eq!(std::fs::read(e.binary()).unwrap(), b"binary");
+    assert!(e.plist_path().exists());
+    assert!(commands(&runner, "claude").is_empty());
+    let launchctl = commands(&runner, "launchctl");
+    assert_eq!(launchctl.iter().filter(|c| c[1] == "bootstrap").count(), 1);
+    assert_eq!(launchctl.iter().filter(|c| c[1] == "kickstart").count(), 1);
+}
+
+#[test]
+fn connect_registers_local_scope_only() {
+    let call = connect_command("tok", "/Users/x/.local/bin/wa-mcp");
+    assert_eq!(call[..5], ["claude", "mcp", "add", "--scope", "local"]);
+    assert!(call.iter().any(|a| a == "WA_MCP_GRANT=tok"));
+    assert_eq!(call[5], "whatsapp");
+    assert_eq!(call[call.len() - 1], "serve");
+    assert!(!call.iter().any(|a| a == "project" || a == "user"));
+}
+
+#[test]
+fn connect_print_warns_not_to_commit() {
+    let text = print_snippet("tok", "/bin/wa-mcp", None);
+    assert!(text.contains("WA_MCP_GRANT"));
+    assert!(text.to_lowercase().contains("do not commit"));
+}
+
+#[test]
+fn channel_connect_registers_whatsapp_channel() {
+    let call = channel_command("tok", "/bin/wa-mcp", "triage");
+    assert_eq!(call[5], "whatsapp-channel");
+    assert_eq!(call[call.len() - 3..], ["serve", "--channel", "triage"]);
+    assert!(call.iter().any(|a| a == "WA_MCP_GRANT=tok"));
+}
+
+#[test]
+fn connect_warns_about_shell_boundary_and_prints_deny_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let text = connect_warning(&e.paths);
+    assert!(text.to_lowercase().contains("shell"));
+    assert!(text.contains(&e.paths.root.display().to_string()));
+    assert!(text.contains("Read("));
+    assert!(text.contains("Edit("));
+    assert!(text.contains("Bash(wa-mcp outbox"));
+    assert!(text.contains("Bash(wa-mcp allowlist"));
+}
+
+#[test]
+fn allowlist_add_warns_and_warns_more_for_groups() {
+    let person = allowlist_warning("15551234567@s.whatsapp.net");
+    let group = allowlist_warning("120363000000@g.us");
+    assert!(person.to_lowercase().contains("without asking"));
+    assert!(!person.to_lowercase().contains("every member"));
+    assert!(group.to_lowercase().contains("every member"));
+}
+
+#[test]
+fn uninstall_keeps_data_without_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let mut store = Store::open(&e.paths.app_db).unwrap();
+    store
+        .add_account(&AccountLabel::parse("work").unwrap(), None)
+        .unwrap();
+    store
+        .create_grant("/project", &[AccountLabel::parse("work").unwrap()], false)
+        .unwrap();
+    drop(store);
+    let runner = RecordingRunner::default();
+    install(&runner, &e).unwrap();
+    uninstall(&runner, &e, false).unwrap();
+    assert!(!e.plist_path().exists());
+    assert!(!e.binary().exists());
+    assert!(e.paths.app_db.exists());
+    assert!(
+        commands(&runner, "launchctl")
+            .iter()
+            .any(|c| c[1] == "bootout")
+    );
+    assert!(
+        commands(&runner, "claude")
+            .iter()
+            .any(|c| c.contains(&"remove".to_owned()) && c.contains(&"whatsapp".to_owned()))
+    );
+    uninstall(&runner, &e, true).unwrap();
+    assert!(!e.paths.root.exists());
+}
+
+fn healthy() -> DoctorFacts {
+    DoctorFacts {
+        binary_installed: true,
+        agent_loaded: true,
+        daemon_reachable: true,
+        root_mode: Some(0o700),
+        db_mode: Some(0o600),
+        filevault_on: Some(true),
+        time_machine_excluded: Some(true),
+    }
+}
+
+#[test]
+fn doctor_flags_filevault_off_and_bad_permissions() {
+    assert!(doctor_report(&healthy()).iter().all(|c| c.ok));
+    let bad = DoctorFacts {
+        filevault_on: Some(false),
+        root_mode: Some(0o755),
+        db_mode: Some(0o644),
+        ..healthy()
+    };
+    let failed: Vec<String> = doctor_report(&bad)
+        .into_iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    let unknown = DoctorFacts {
+        filevault_on: None,
+        ..healthy()
+    };
+    assert!(doctor_report(&unknown).iter().any(|c| !c.ok));
+}
+
+#[test]
+fn status_never_prints_token() {
+    let status = json!({ "accounts": [{
+        "label": "work",
+        "status": { "state": "connected" },
+        "last_connected_ms": 1,
+        "undecryptable": 2,
+        "token": "seeded-token",
+        "phone": "15551234567"
+    }]});
+    let text = render_status(&status);
+    assert!(text.contains("work"));
+    assert!(text.contains("connected"));
+    assert!(!text.contains("seeded-token"));
+    assert!(!text.contains("15551234567"));
+}
+
+#[test]
+fn terminal_output_strips_control_sequences() {
+    assert_eq!(
+        sanitize("ok\u{1b}]0;evil\u{7}\u{1b}[2Jtext\n"),
+        "ok]0;evil[2Jtext "
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_log_contains_no_seeded_secrets() {
+    let dir = tempfile::Builder::new()
+        .prefix("wa")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = Paths::under(dir.path().join("h"));
+    paths.ensure().unwrap();
+    let log = paths.logs.join("daemon.log");
+    let _guard = tracing::subscriber::set_default(file_subscriber(&log, "debug").unwrap());
+    let work = AccountLabel::parse("work").unwrap();
+    let mut store = Store::open(&paths.app_db).unwrap();
+    store.add_account(&work, Some("15551234567")).unwrap();
+    store
+        .set_account_status(&work, &AccountStatus::Connected, 1)
+        .unwrap();
+    let (_, token) = store
+        .create_grant("/project", &[work.clone()], true)
+        .unwrap();
+    drop(store);
+    let factory = Arc::new(FakeSessionFactory::default());
+    let server = DaemonServer::bind(DaemonDeps {
+        paths: paths.clone(),
+        factory: factory.clone(),
+        auth: Arc::new(FakeOwnerAuth::allow()),
+        notifier: Arc::new(RecordingNotifier::default()),
+        clock: Arc::new(SystemClock),
+    })
+    .await
+    .unwrap();
+    let task = tokio::spawn(server.serve());
+    let fake = factory.session(&work);
+    fake.wait_attached().await;
+    let message = SessionInput::Message(IncomingMessage {
+        account: work.clone(),
+        chat: "15551234567@s.whatsapp.net".to_owned(),
+        chat_alt: None,
+        sender: "15551234567@s.whatsapp.net".to_owned(),
+        sender_alt: None,
+        id: "m1".to_owned(),
+        ts_ms: 1,
+        from_me: false,
+        is_group: false,
+        display_name: Some("SeededName".to_owned()),
+        kind: MessageKind::Text,
+        text: Some("seeded-message-text".to_owned()),
+        quoted_id: None,
+        media: None,
+        origin: Origin::Live,
+        ephemeral_secs: None,
+    });
+    fake.deliver(vec![message]).await.unwrap();
+    let mut client = IpcClient::connect(
+        &paths.socket,
+        Role::Bridge {
+            grant_token: Some(token.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let code = client
+        .bridge(BridgeRequest::LinkAccount {
+            label: work.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(code["code"], "FAKE1234");
+    IpcClient::connect(&paths.socket, Role::Cli)
+        .await
+        .unwrap()
+        .admin(AdminRequest::Status)
+        .await
+        .unwrap();
+    task.abort();
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    for secret in [
+        "seeded-message-text",
+        "SeededName",
+        "15551234567",
+        "FAKE1234",
+        token.as_str(),
+    ] {
+        assert!(!text.contains(secret), "log contains {secret}");
+    }
+}

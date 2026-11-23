@@ -1,0 +1,412 @@
+//! The `wa-mcp` command line.
+
+mod account;
+mod connect;
+mod doctor;
+mod install;
+mod logging;
+mod outbox;
+mod status;
+
+pub use connect::{ConnectArgs, channel_command, connect_command, connect_warning, print_snippet};
+pub use doctor::{Check, DoctorFacts, doctor_report};
+pub use install::{
+    AGENT_LABEL, InstallEnv, RecordingRunner, RunOutput, Runner, SystemRunner, install, plist,
+    uninstall,
+};
+pub use logging::{file_subscriber, log_level};
+pub use outbox::{allowlist_warning, render_outbox};
+pub use status::{render_status, sanitize};
+
+use crate::bridge::{serve_channel_stdio, serve_stdio};
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use connect::GRANT_ENV;
+use std::path::PathBuf;
+use std::sync::Arc;
+use wa_daemon::{DaemonDeps, MacNotifier, MacOwnerAuth, SystemClock, run_daemon};
+use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode};
+use wa_ipc::{AdminRequest, IpcClient, Role};
+use wa_session::real::RealSessionFactory;
+use wa_store::Paths;
+
+#[derive(Parser)]
+#[command(name = "wa-mcp", version, about = "Local WhatsApp MCP daemon")]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the background daemon (started by launchd).
+    Daemon,
+    /// Run the MCP stdio bridge (started by an MCP client).
+    Serve {
+        /// Serve a Claude Code channel doorbell for this subscription.
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// Install the binary and background daemon.
+    Install,
+    /// Remove the daemon. Data stays unless --purge is given.
+    Uninstall {
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Manage accounts.
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+    /// Link an account with a QR code, or a pairing code with --phone.
+    Login {
+        label: String,
+        #[arg(long)]
+        phone: bool,
+    },
+    /// Unlink an account and delete its keys (Touch ID).
+    Logout { label: String },
+    /// Give the current project access (Touch ID).
+    Connect {
+        #[arg(long, value_delimiter = ',')]
+        accounts: Vec<String>,
+        #[arg(long)]
+        allow_send: bool,
+        #[arg(long)]
+        channel: Option<String>,
+        /// Print a config for other MCP clients instead of registering.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Revoke the current project's access.
+    Disconnect,
+    /// Show the health of every account.
+    Status,
+    /// Check the install, permissions, and disk protections.
+    Doctor,
+    /// Review messages waiting for approval.
+    Outbox {
+        #[command(subcommand)]
+        command: Option<OutboxCommand>,
+    },
+    /// Set an account's send mode (Touch ID).
+    Mode { account: String, mode: ModeArg },
+    /// Manage chats agents may message without approval.
+    Allowlist {
+        #[command(subcommand)]
+        command: AllowlistCommand,
+    },
+    /// Manage event subscriptions for the current project.
+    Subscription {
+        #[command(subcommand)]
+        command: SubscriptionCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCommand {
+    /// Create an account label.
+    Add {
+        label: String,
+        #[arg(long)]
+        phone: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OutboxCommand {
+    /// Send a held message (Touch ID).
+    Approve { id: i64 },
+    /// Discard a held message.
+    Deny { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum AllowlistCommand {
+    /// Allow immediate sends to a chat (Touch ID).
+    Add { account: String, chat: String },
+    /// Require approval for a chat again.
+    Remove { account: String, chat: String },
+}
+
+#[derive(Subcommand)]
+enum SubscriptionCommand {
+    /// Create a subscription.
+    Add {
+        name: String,
+        #[arg(long, value_delimiter = ',')]
+        accounts: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        chats: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        senders: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Off,
+    Approve,
+    Allowlist,
+}
+
+fn label(value: &str) -> anyhow::Result<AccountLabel> {
+    AccountLabel::parse(value)
+        .map_err(|_| anyhow::anyhow!("account labels use lowercase letters, digits, `-`, and `_`"))
+}
+
+fn labels(values: &[String]) -> anyhow::Result<Vec<AccountLabel>> {
+    values.iter().map(|value| label(value)).collect()
+}
+
+fn chat(value: &str) -> anyhow::Result<ChatRef> {
+    ChatRef::parse(value).map_err(|_| anyhow::anyhow!("not a valid phone number or JID"))
+}
+
+fn chats(values: &[String]) -> anyhow::Result<Option<Vec<ChatRef>>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    values
+        .iter()
+        .map(|value| chat(value))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn project_dir() -> anyhow::Result<PathBuf> {
+    std::env::current_dir()
+        .context("cannot read the current directory")?
+        .canonicalize()
+        .context("cannot resolve the current directory")
+}
+
+async fn admin(paths: &Paths, request: AdminRequest) -> anyhow::Result<serde_json::Value> {
+    Ok(IpcClient::connect(&paths.socket, Role::Cli)
+        .await?
+        .admin(request)
+        .await?)
+}
+
+fn print_lines(lines: Vec<String>) {
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+async fn run_daemon_command(paths: Paths) -> anyhow::Result<()> {
+    paths.ensure()?;
+    let subscriber = file_subscriber(&paths.logs.join("daemon.log"), &log_level(&paths.config))?;
+    tracing::subscriber::set_global_default(subscriber).context("cannot start logging")?;
+    run_daemon(DaemonDeps {
+        paths,
+        factory: Arc::new(RealSessionFactory),
+        auth: Arc::new(MacOwnerAuth),
+        notifier: Arc::new(MacNotifier),
+        clock: Arc::new(SystemClock),
+    })
+    .await?;
+    Ok(())
+}
+
+/// Parses arguments and runs the command.
+pub async fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let runner = SystemRunner;
+    match cli.command {
+        Command::Daemon => run_daemon_command(Paths::resolve()?).await,
+        Command::Serve { channel } => {
+            let paths = Paths::resolve()?;
+            let grant = std::env::var(GRANT_ENV).ok().filter(|t| !t.is_empty());
+            match channel {
+                Some(name) => serve_channel_stdio(paths.socket, grant, name).await,
+                None => serve_stdio(paths.socket, grant).await,
+            }
+        }
+        Command::Install => {
+            print_lines(install(&runner, &InstallEnv::discover()?)?);
+            Ok(())
+        }
+        Command::Uninstall { purge } => {
+            print_lines(uninstall(&runner, &InstallEnv::discover()?, purge)?);
+            Ok(())
+        }
+        Command::Account {
+            command: AccountCommand::Add { label: name, phone },
+        } => {
+            let paths = Paths::resolve()?;
+            let phone = phone
+                .map(|raw| match ChatRef::parse(&raw) {
+                    Ok(ChatRef::Phone(digits)) => Ok(digits),
+                    _ => bail!("not a valid phone number"),
+                })
+                .transpose()?;
+            admin(
+                &paths,
+                AdminRequest::AddAccount {
+                    label: label(&name)?,
+                    phone,
+                },
+            )
+            .await?;
+            println!("Added {name}. Link it with `wa-mcp login {name}`.");
+            Ok(())
+        }
+        Command::Login { label: name, phone } => {
+            account::login(&Paths::resolve()?, label(&name)?, phone).await
+        }
+        Command::Logout { label: name } => {
+            admin(
+                &Paths::resolve()?,
+                AdminRequest::Logout {
+                    label: label(&name)?,
+                },
+            )
+            .await?;
+            println!("Unlinked {name} and deleted its keys.");
+            Ok(())
+        }
+        Command::Connect {
+            accounts,
+            allow_send,
+            channel,
+            print,
+        } => {
+            let env = InstallEnv::discover()?;
+            let lines = connect::connect(
+                &runner,
+                &env,
+                &project_dir()?,
+                ConnectArgs {
+                    accounts: labels(&accounts)?,
+                    allow_send,
+                    channel,
+                    print,
+                },
+            )
+            .await?;
+            print_lines(lines);
+            Ok(())
+        }
+        Command::Disconnect => {
+            let env = InstallEnv::discover()?;
+            print_lines(connect::disconnect(&runner, &env, &project_dir()?).await?);
+            Ok(())
+        }
+        Command::Status => {
+            let status = admin(&Paths::resolve()?, AdminRequest::Status).await?;
+            println!("{}", render_status(&status));
+            Ok(())
+        }
+        Command::Doctor => {
+            let env = InstallEnv::discover()?;
+            let report = doctor_report(&doctor::gather(&runner, &env).await);
+            let healthy = report.iter().all(|check| check.ok);
+            for check in report {
+                let mark = if check.ok { "ok " } else { "FAIL" };
+                println!("{mark} {}: {}", check.name, check.detail);
+            }
+            if !healthy {
+                bail!("some checks failed");
+            }
+            Ok(())
+        }
+        Command::Outbox { command } => {
+            let paths = Paths::resolve()?;
+            match command {
+                None => {
+                    let items = admin(&paths, AdminRequest::OutboxList).await?;
+                    println!("{}", render_outbox(&items));
+                }
+                Some(OutboxCommand::Approve { id }) => {
+                    let result = admin(&paths, AdminRequest::OutboxApprove { id }).await?;
+                    println!(
+                        "Message {id}: {}",
+                        result["state"].as_str().unwrap_or("unknown")
+                    );
+                }
+                Some(OutboxCommand::Deny { id }) => {
+                    admin(&paths, AdminRequest::OutboxDeny { id }).await?;
+                    println!("Message {id} was denied.");
+                }
+            }
+            Ok(())
+        }
+        Command::Mode { account, mode } => {
+            let mode = match mode {
+                ModeArg::Off => SendMode::Off,
+                ModeArg::Approve => SendMode::Approve,
+                ModeArg::Allowlist => SendMode::Allowlist,
+            };
+            admin(
+                &Paths::resolve()?,
+                AdminRequest::SetSendMode {
+                    account: label(&account)?,
+                    mode,
+                },
+            )
+            .await?;
+            println!("Updated the send mode for {account}.");
+            Ok(())
+        }
+        Command::Allowlist { command } => {
+            let paths = Paths::resolve()?;
+            match command {
+                AllowlistCommand::Add { account, chat: raw } => {
+                    println!("{}", allowlist_warning(&raw));
+                    admin(
+                        &paths,
+                        AdminRequest::AllowlistAdd {
+                            account: label(&account)?,
+                            chat: chat(&raw)?,
+                        },
+                    )
+                    .await?;
+                    println!("Added to the allowlist.");
+                }
+                AllowlistCommand::Remove { account, chat: raw } => {
+                    admin(
+                        &paths,
+                        AdminRequest::AllowlistRemove {
+                            account: label(&account)?,
+                            chat: chat(&raw)?,
+                        },
+                    )
+                    .await?;
+                    println!("Removed from the allowlist.");
+                }
+            }
+            Ok(())
+        }
+        Command::Subscription {
+            command:
+                SubscriptionCommand::Add {
+                    name,
+                    accounts,
+                    chats: chat_values,
+                    senders,
+                },
+        } => {
+            let filter = EventFilter {
+                accounts: (!accounts.is_empty())
+                    .then(|| labels(&accounts))
+                    .transpose()?,
+                chats: chats(&chat_values)?,
+                senders: chats(&senders)?,
+                types: None,
+            };
+            admin(
+                &Paths::resolve()?,
+                AdminRequest::SubscriptionAdd {
+                    project: project_dir()?.display().to_string(),
+                    name: name.clone(),
+                    filter,
+                },
+            )
+            .await?;
+            println!("Created subscription {name}.");
+            Ok(())
+        }
+    }
+}

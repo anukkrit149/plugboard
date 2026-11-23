@@ -772,3 +772,24 @@ async fn store_handle_survives_a_panicking_task() {
     assert!(matches!(err, StoreError::Io(_)));
     assert!(handle.call(|s| s.list_accounts()).await.unwrap().is_empty());
 }
+
+#[test]
+fn rotated_token_replaces_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path().join("home"));
+    paths.ensure().unwrap();
+    let mut store = Store::open(&paths.app_db).unwrap();
+    let label = AccountLabel::parse("rotate").unwrap();
+    store.add_account(&label, None).unwrap();
+    let (grant, old) = store.create_grant("/p", &[label], false).unwrap();
+    let (same, new) = store.rotate_grant("/p").unwrap();
+    assert_eq!(same.id, grant.id);
+    assert_ne!(old, new);
+    assert_eq!(store.resolve_grant(&old).unwrap(), None);
+    assert_eq!(store.resolve_grant(&new).unwrap(), Some(grant));
+    assert_eq!(store.active_projects().unwrap(), ["/p"]);
+    assert_eq!(
+        store.rotate_grant("/missing").err(),
+        Some(StoreError::NotFound)
+    );
+}

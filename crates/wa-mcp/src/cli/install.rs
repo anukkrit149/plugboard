@@ -1,0 +1,260 @@
+//! Installs the binary and launchd agent. It grants nothing and registers no
+//! MCP server, because access is given per project by `wa-mcp connect`.
+
+use super::connect::{CHANNEL_SERVER, MAIN_SERVER};
+use anyhow::{Context, bail};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use wa_store::{Paths, Store};
+
+pub const AGENT_LABEL: &str = "local.wa-mcp.daemon";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    pub success: bool,
+    pub stdout: String,
+}
+
+/// Runs external commands, so tests never touch launchd or Claude config.
+pub trait Runner {
+    fn run(&self, program: &str, args: &[String], cwd: Option<&Path>) -> io::Result<RunOutput>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn run(&self, program: &str, args: &[String], cwd: Option<&Path>) -> io::Result<RunOutput> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.output()?;
+        Ok(RunOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        })
+    }
+}
+
+/// Records commands and simulates whether the launchd agent is loaded.
+#[derive(Debug, Default)]
+pub struct RecordingRunner {
+    calls: Mutex<Vec<Vec<String>>>,
+    loaded: AtomicBool,
+}
+
+impl RecordingRunner {
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+impl Runner for RecordingRunner {
+    fn run(&self, program: &str, args: &[String], _cwd: Option<&Path>) -> io::Result<RunOutput> {
+        let mut call = vec![program.to_owned()];
+        call.extend_from_slice(args);
+        self.calls.lock().expect("calls lock").push(call);
+        let mut success = true;
+        if program == "launchctl" {
+            match args.first().map(String::as_str) {
+                Some("print") => success = self.loaded.load(Ordering::SeqCst),
+                Some("bootstrap") => self.loaded.store(true, Ordering::SeqCst),
+                Some("bootout") => self.loaded.store(false, Ordering::SeqCst),
+                _ => {}
+            }
+        }
+        Ok(RunOutput {
+            success,
+            stdout: String::new(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallEnv {
+    pub home: PathBuf,
+    pub uid: u32,
+    pub exe: PathBuf,
+    pub paths: Paths,
+}
+
+impl InstallEnv {
+    pub fn discover() -> anyhow::Result<Self> {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(Self {
+            home: PathBuf::from(home),
+            // SAFETY: `geteuid` has no preconditions.
+            uid: unsafe { libc::geteuid() },
+            exe: std::env::current_exe().context("cannot find this executable")?,
+            paths: Paths::resolve()?,
+        })
+    }
+
+    pub fn binary(&self) -> PathBuf {
+        self.home.join(".local").join("bin").join("wa-mcp")
+    }
+
+    pub fn plist_path(&self) -> PathBuf {
+        self.home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{AGENT_LABEL}.plist"))
+    }
+
+    fn domain(&self) -> String {
+        format!("gui/{}", self.uid)
+    }
+
+    fn service(&self) -> String {
+        format!("{}/{AGENT_LABEL}", self.domain())
+    }
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The launchd agent definition.
+pub fn plist(env: &InstallEnv) -> String {
+    let binary = xml_escape(&env.binary().display().to_string());
+    let stderr = xml_escape(&env.paths.logs.join("launchd.err.log").display().to_string());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{binary}</string>
+    <string>daemon</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardErrorPath</key><string>{stderr}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn is_loaded(runner: &dyn Runner, env: &InstallEnv) -> bool {
+    runner
+        .run("launchctl", &["print".to_owned(), env.service()], None)
+        .is_ok_and(|output| output.success)
+}
+
+fn copy_binary(env: &InstallEnv) -> anyhow::Result<()> {
+    let target = env.binary();
+    let dir = target.parent().context("invalid install path")?;
+    std::fs::create_dir_all(dir).context("cannot create ~/.local/bin")?;
+    if env.exe == target {
+        return Ok(());
+    }
+    // Renamed into place so a running daemon keeps its old file intact.
+    let temporary = target.with_extension("new");
+    std::fs::copy(&env.exe, &temporary).context("cannot copy the wa-mcp binary")?;
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&temporary, &target).context("cannot install the wa-mcp binary")?;
+    Ok(())
+}
+
+/// Installs or updates. Safe to run repeatedly.
+pub fn install(runner: &dyn Runner, env: &InstallEnv) -> anyhow::Result<Vec<String>> {
+    copy_binary(env)?;
+    env.paths.ensure()?;
+    let plist_path = env.plist_path();
+    std::fs::create_dir_all(plist_path.parent().context("invalid plist path")?)?;
+    std::fs::write(&plist_path, plist(env)).context("cannot write the launchd agent")?;
+    let args = if is_loaded(runner, env) {
+        vec!["kickstart".to_owned(), "-k".to_owned(), env.service()]
+    } else {
+        vec![
+            "bootstrap".to_owned(),
+            env.domain(),
+            plist_path.display().to_string(),
+        ]
+    };
+    let started = runner.run("launchctl", &args, None)?;
+    if !started.success {
+        bail!("launchd could not start the daemon");
+    }
+    Ok(vec![
+        format!("Installed {}", env.binary().display()),
+        "The daemon is running. No project has access yet.".to_owned(),
+        "Next: `wa-mcp account add <label>`, `wa-mcp login <label>`, then run \
+         `wa-mcp connect --accounts <label>` inside a project."
+            .to_owned(),
+    ])
+}
+
+/// Removes the agent and known registrations. Data stays unless `purge` is set.
+pub fn uninstall(
+    runner: &dyn Runner,
+    env: &InstallEnv,
+    purge: bool,
+) -> anyhow::Result<Vec<String>> {
+    if is_loaded(runner, env) {
+        runner.run("launchctl", &["bootout".to_owned(), env.service()], None)?;
+    }
+    if env.paths.app_db.exists() {
+        let projects = Store::open(&env.paths.app_db)?.active_projects()?;
+        for project in projects {
+            let cwd = PathBuf::from(&project);
+            for server in [MAIN_SERVER, CHANNEL_SERVER] {
+                let args = ["mcp", "remove", "--scope", "local", server].map(str::to_owned);
+                // The project may be gone, or Claude Code may not be installed.
+                let _ = runner.run("claude", &args, cwd.is_dir().then_some(cwd.as_path()));
+            }
+        }
+    }
+    remove_if_present(&env.plist_path())?;
+    remove_if_present(&env.binary())?;
+    let mut lines = vec!["Removed the wa-mcp daemon and project registrations.".to_owned()];
+    if purge {
+        let media = env.paths.media_root.parent().map(Path::to_path_buf);
+        for dir in [
+            Some(env.paths.root.clone()),
+            media,
+            Some(env.paths.logs.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => bail!("could not remove all wa-mcp data"),
+            }
+        }
+        lines.push("Deleted all local messages, keys, and logs.".to_owned());
+    } else {
+        lines.push(format!(
+            "Your data is still in {}. Use --purge to delete it.",
+            env.paths.root.display()
+        ));
+    }
+    Ok(lines)
+}
+
+fn remove_if_present(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| "could not remove an installed file"),
+    }
+}

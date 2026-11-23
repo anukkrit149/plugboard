@@ -704,3 +704,41 @@ async fn full_flow_message_reaches_wait_for_events() {
     );
     fake.exit(SessionExit::Stopped);
 }
+
+#[tokio::test]
+async fn rotating_a_grant_requires_owner_auth() {
+    let r = rig().await;
+    r.auth.set_allowed(false);
+    let denied = r
+        .cli()
+        .await
+        .admin(AdminRequest::RotateGrant {
+            project: "/project".to_owned(),
+        })
+        .await;
+    assert_eq!(denied.unwrap_err().code, ErrorCode::AuthDenied);
+    r.bridge()
+        .await
+        .bridge(BridgeRequest::ListAccounts)
+        .await
+        .unwrap();
+    r.auth.set_allowed(true);
+    let rotated = r
+        .cli()
+        .await
+        .admin(AdminRequest::RotateGrant {
+            project: "/project".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(rotated["token"].as_str().unwrap(), r.token);
+    assert_eq!(
+        r.bridge()
+            .await
+            .bridge(BridgeRequest::ListAccounts)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotConnected
+    );
+}
