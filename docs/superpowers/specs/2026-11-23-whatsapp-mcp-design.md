@@ -134,7 +134,7 @@ Isolating the library behind `WhatsAppSession` limits the damage if it breaks or
 ### Files (proposed)
 
 ```text
-~/Library/Application Support/wa-mcp/      0700, excluded from Time Machine and Spotlight
+~/Library/Application Support/wa-mcp.noindex/  0700, excluded from Time Machine; `.noindex` keeps Spotlight out
   config.toml
   app.db
   accounts/<label>/protocol.db

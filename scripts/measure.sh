@@ -14,7 +14,7 @@ fi
 minutes=$1
 out=${2:-wa-mcp-measure-$(date +%Y%m%d-%H%M%S).csv}
 interval=${WA_MEASURE_INTERVAL:-30}
-root=${WA_MCP_HOME:-$HOME/Library/Application Support/wa-mcp}
+root=${WA_MCP_HOME:-$HOME/Library/Application Support/wa-mcp.noindex}
 
 file_kb() {
   local total=0 size path

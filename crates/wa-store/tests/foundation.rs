@@ -201,7 +201,6 @@ fn files_are_private() {
         assert_eq!(mode(&p), 0o600, "{suffix}");
     }
     // Test roots never get Spotlight or Time Machine side effects.
-    assert!(!paths.root.join(".metadata_never_index").exists());
 }
 
 #[test]

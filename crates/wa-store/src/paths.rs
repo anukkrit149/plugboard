@@ -18,7 +18,7 @@ pub struct Paths {
     pub accounts: PathBuf,
     pub media_root: PathBuf,
     pub logs: PathBuf,
-    /// Run `tmutil` and write `.metadata_never_index`. Only for the real
+    /// Run `tmutil` to exclude data from backups. Only for the real
     /// default location, never for an override or a test root.
     system_hooks: bool,
 }
@@ -58,7 +58,9 @@ impl Paths {
             .map(PathBuf::from)
             .ok_or_else(|| StoreError::Io("HOME is not set".to_owned()))?;
         let library = home.join("Library");
-        let root = library.join("Application Support").join("wa-mcp");
+        // Spotlight skips `.noindex` folders. A `.metadata_never_index` marker
+        // inside the folder does not stop it on current macOS.
+        let root = library.join("Application Support").join("wa-mcp.noindex");
         Ok(Self {
             config: root.join("config.toml"),
             app_db: root.join("app.db"),
@@ -96,19 +98,8 @@ impl Paths {
         Ok(())
     }
 
-    /// Spotlight marker plus Time Machine exclusion. Both must succeed: backups
-    /// of private messages are a privacy leak, so failure is an error. Messages
-    /// carry no path data.
+    /// Backups of private messages are a privacy leak, so failure is an error.
     fn exclude_from_indexing(&self, tmutil: &Path) -> Result<(), StoreError> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let marker = self.root.join(".metadata_never_index");
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&marker)
-            .map_err(|_| StoreError::Io("cannot write .metadata_never_index".to_owned()))?;
-        crate::schema::set_private(&marker)?;
         let status = std::process::Command::new(tmutil)
             .arg("addexclusion")
             .arg(&self.root)
@@ -166,7 +157,7 @@ mod tests {
             Paths::from_env_values(Some(OsStr::new("")), Some(OsStr::new("/Users/me"))).unwrap();
         assert_eq!(
             p.root,
-            Path::new("/Users/me/Library/Application Support/wa-mcp")
+            Path::new("/Users/me/Library/Application Support/wa-mcp.noindex")
         );
         assert_eq!(
             p.media_root,
@@ -196,6 +187,5 @@ mod tests {
                 .is_err()
         );
         assert!(p.exclude_from_indexing(Path::new("/usr/bin/true")).is_ok());
-        assert!(p.root.join(".metadata_never_index").exists());
     }
 }
