@@ -84,6 +84,9 @@ CREATE INDEX messages_expiry ON messages(expires_at) WHERE expires_at IS NOT NUL
 
 -- External-content FTS5 index over message text, kept in sync by triggers.
 CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='id');
+-- PRAGMA secure_delete does not reach FTS5 segments; this option makes FTS5 zero
+-- deleted index entries so purged text is not recoverable from the file.
+INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1);
 CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
 END;
@@ -130,6 +133,8 @@ CREATE TABLE subscriptions (
     name              TEXT NOT NULL,
     filter            TEXT NOT NULL,
     acked_seq         INTEGER NOT NULL DEFAULT 0,
+    -- highest seq returned to the consumer; acks may not pass it, across restarts
+    delivered_seq     INTEGER NOT NULL DEFAULT 0,
     lease_holder      TEXT,
     lease_expires_ms  INTEGER,
     created_ms        INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
@@ -150,9 +155,9 @@ CREATE TABLE outbox (
     id            INTEGER PRIMARY KEY,
     account       TEXT NOT NULL REFERENCES accounts(label) ON DELETE CASCADE,
     chat          TEXT NOT NULL,
-    text          TEXT NOT NULL,
+    text          TEXT,
     state         TEXT NOT NULL,
-    requester     INTEGER REFERENCES grants(id),
+    grant_id      INTEGER NOT NULL REFERENCES grants(id),
     decision      TEXT,
     result        TEXT,
     created_ms    INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),

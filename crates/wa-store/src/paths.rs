@@ -91,31 +91,35 @@ impl Paths {
             }
         }
         if self.system_hooks {
-            self.exclude_from_indexing()?;
+            self.exclude_from_indexing(Path::new("/usr/bin/tmutil"))?;
         }
         Ok(())
     }
 
-    fn exclude_from_indexing(&self) -> Result<(), StoreError> {
-        use std::io::Write;
+    /// Spotlight marker plus Time Machine exclusion. Both must succeed: backups
+    /// of private messages are a privacy leak, so failure is an error. Messages
+    /// carry no path data.
+    fn exclude_from_indexing(&self, tmutil: &Path) -> Result<(), StoreError> {
         use std::os::unix::fs::OpenOptionsExt;
         let marker = self.root.join(".metadata_never_index");
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(&marker)?
-            .flush()?;
+            .open(&marker)
+            .map_err(|_| StoreError::Io("cannot write .metadata_never_index".to_owned()))?;
         crate::schema::set_private(&marker)?;
-        // Best effort: backups are a convenience, not a correctness property.
-        let _ = std::process::Command::new("tmutil")
+        let status = std::process::Command::new(tmutil)
             .arg("addexclusion")
             .arg(&self.root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        Ok(())
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            _ => Err(StoreError::Io("tmutil addexclusion failed".to_owned())),
+        }
     }
 
     pub fn protocol_db(&self, a: &AccountLabel) -> PathBuf {
@@ -175,5 +179,23 @@ mod tests {
     #[test]
     fn no_home_and_no_override_is_an_error() {
         assert!(Paths::from_env_values(None, None).is_err());
+    }
+
+    #[test]
+    fn failed_time_machine_exclusion_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path().join("home"));
+        p.ensure().unwrap();
+        // Never runs the real tmutil.
+        assert!(
+            p.exclude_from_indexing(Path::new("/usr/bin/false"))
+                .is_err()
+        );
+        assert!(
+            p.exclude_from_indexing(Path::new("/nonexistent/tmutil"))
+                .is_err()
+        );
+        assert!(p.exclude_from_indexing(Path::new("/usr/bin/true")).is_ok());
+        assert!(p.root.join(".metadata_never_index").exists());
     }
 }

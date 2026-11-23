@@ -661,6 +661,90 @@ fn salt_never_appears_in_debug_or_errors() {
     drop(store);
 }
 
+// ---- purge ----
+
+fn raw_bytes_contain(dir: &tempfile::TempDir, needle: &str) -> bool {
+    ["app.db", "app.db-wal"].iter().any(|name| {
+        std::fs::read(dir.path().join("home").join(name))
+            .map(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .unwrap_or(false)
+    })
+}
+
+fn purge_leaves_no_trace(purge_sql: &str, word: &str) {
+    let (dir, store) = store_with(&["work"]);
+    drop(store);
+    let conn = Connection::open(dir.path().join("home/app.db")).unwrap();
+    conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL;")
+        .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO messages (account, canonical_chat, canonical_sender, msg_id, wire_chat,
+            wire_sender, ts_ms, kind, text, origin)
+         VALUES ('work','c','s','m1','c','s',1,'text','keep {word} here','live');"
+    ))
+    .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    assert!(
+        raw_bytes_contain(&dir, word),
+        "sanity: word is stored before purge"
+    );
+    conn.execute_batch(purge_sql).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    let hits: i64 = conn
+        .query_row(
+            &format!("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '{word}'"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hits, 0);
+    assert!(
+        !raw_bytes_contain(&dir, word),
+        "purged text still in the file"
+    );
+}
+
+#[test]
+fn deleted_message_text_is_not_recoverable_from_the_file() {
+    purge_leaves_no_trace("DELETE FROM messages;", "zyxqwdeleteword");
+}
+
+#[test]
+fn revoked_message_text_is_not_recoverable_from_the_file() {
+    purge_leaves_no_trace("UPDATE messages SET text = NULL;", "zyxqwrevokeword");
+}
+
+#[test]
+fn schema_supports_durable_ack_bound_and_nullable_outbox_text() {
+    let (dir, mut store) = store_with(&["work"]);
+    let (grant, _) = store.create_grant("/p", &[work()], true).unwrap();
+    let conn = Connection::open(dir.path().join("home/app.db")).unwrap();
+    conn.execute(
+        "INSERT INTO subscriptions (grant_id, name, filter) VALUES (?1, 's', '{}')",
+        [grant.id],
+    )
+    .unwrap();
+    let delivered: i64 = conn
+        .query_row("SELECT delivered_seq FROM subscriptions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(delivered, 0);
+    conn.execute(
+        "INSERT INTO outbox (account, chat, text, state, grant_id) VALUES ('work','c',NULL,'sent',?1)",
+        [grant.id],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO outbox (account, chat, text, state, grant_id) VALUES ('work','c','t','sent',9999)",
+            [],
+        )
+        .is_err()
+    );
+}
+
 // ---- handle ----
 
 #[tokio::test]
