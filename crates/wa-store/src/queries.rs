@@ -180,6 +180,22 @@ fn parse_message_cursor(cursor: &str) -> Result<(i64, i64), StoreError> {
 }
 
 impl Store {
+    /// The canonical ID for `chat` and whether that chat already exists.
+    pub fn resolve_chat(
+        &self,
+        account: &AccountLabel,
+        chat: &ChatRef,
+    ) -> Result<(String, bool), StoreError> {
+        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat))?;
+        let exists: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE account = ?1 AND canonical_jid = ?2)",
+            )?
+            .query_row(params![account.as_str(), canonical], |r| r.get(0))?;
+        Ok((canonical, exists))
+    }
+
     pub fn list_chats(
         &self,
         g: &Grant,

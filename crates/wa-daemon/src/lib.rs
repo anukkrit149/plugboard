@@ -4,6 +4,8 @@ mod clock;
 mod events;
 mod ingest;
 mod notify;
+mod owner_auth;
+mod send_gate;
 mod supervisor;
 mod sweeper;
 
@@ -11,6 +13,10 @@ pub use clock::{Clock, SystemClock};
 pub use events::{EventBus, EventRouter};
 pub use ingest::{IngestSink, IngestSinkFactory};
 pub use notify::{MacNotifier, Notifier, RecordingNotifier};
+#[cfg(target_os = "macos")]
+pub use owner_auth::MacOwnerAuth;
+pub use owner_auth::{AuthError, FakeOwnerAuth, OwnerAuth};
+pub use send_gate::{GateError, SendGate, SubmitResult};
 pub use supervisor::{SinkFactory, Supervisor};
 pub use sweeper::spawn_sweeper;
 
