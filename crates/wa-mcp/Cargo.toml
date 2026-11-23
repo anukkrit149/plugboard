@@ -12,8 +12,12 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
+wa-daemon = { path = "../wa-daemon" }
+wa-store = { path = "../wa-store" }
+tempfile.workspace = true
 wa-session = { path = "../wa-session", features = ["fake"] }
 tokio = { workspace = true, features = ["test-util"] }
 rmcp = { workspace = true, features = ["client"] }
