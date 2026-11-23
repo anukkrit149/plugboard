@@ -404,6 +404,27 @@ async fn approval_after_disconnect_is_refused() {
 }
 
 #[tokio::test]
+async fn send_outside_the_grant_does_not_reveal_whether_an_account_exists() {
+    let r = rig_with(|s, _| {
+        s.add_account(&label("private"), None).unwrap();
+    })
+    .await;
+    for account in [label("private"), label("ghost")] {
+        let got = r
+            .bridge()
+            .await
+            .bridge(BridgeRequest::SendMessage {
+                account,
+                chat: chat(),
+                text: "x".to_owned(),
+            })
+            .await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::AccountNotGranted);
+    }
+    assert!(r.fake().sent().is_empty());
+}
+
+#[tokio::test]
 async fn download_returns_only_a_canonical_media_type() {
     let r = rig().await;
     r.fake().script_media(vec![1, 2, 3]);

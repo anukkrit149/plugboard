@@ -155,6 +155,20 @@ impl SendGate {
         chat: &ChatRef,
         text: &str,
     ) -> Result<SubmitResult, GateError> {
+        // Before any lookup, so the answer can't reveal which accounts exist.
+        if !g.accounts.contains(a) {
+            let attempted = String::from(chat.clone());
+            self.audit(
+                "send.refused",
+                a,
+                Some(g.id),
+                &attempted,
+                Some(text),
+                "refused",
+            )
+            .await;
+            return Err(GateError::Refused(RefuseReason::AccountNotGranted));
+        }
         let (account, target) = (a.clone(), chat.clone());
         let (canonical, exists, allowlisted, mode) = self
             .store
