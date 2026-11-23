@@ -131,6 +131,20 @@ fn single_message_seq(dir: &tempfile::TempDir, id: &str) -> Seq {
     Seq(seqs[0])
 }
 
+/// Every event for message `id`, oldest first, as `(seq, type)`.
+fn message_events(dir: &tempfile::TempDir, id: &str) -> Vec<(Seq, String)> {
+    db(dir)
+        .prepare(
+            "SELECT e.seq, e.type FROM events e JOIN messages m ON m.id = e.message_id
+             WHERE m.msg_id = ?1 ORDER BY e.seq",
+        )
+        .unwrap()
+        .query_map([id], |r| Ok((Seq(r.get(0)?), r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 fn column<T: rusqlite::types::FromSql>(dir: &tempfile::TempDir, col: &str, id: &str) -> T {
     db(dir)
         .query_row(
@@ -304,11 +318,26 @@ fn decrypted_redelivery_fills_the_placeholder() {
         media: Some(media()),
         ..msg("m1", PN, PN)
     });
-    let out = s.ingest_batch(&[decrypted], 2).unwrap();
+    let out = s.ingest_batch(std::slice::from_ref(&decrypted), 2).unwrap();
 
-    assert_eq!((out.inserted.len(), out.duplicates), (0, 1));
-    assert_eq!(out.latest_seq, None);
-    assert_eq!(single_message_seq(&dir, "m1"), first);
+    assert_eq!((out.inserted.len(), out.duplicates), (1, 0));
+    let update = out.inserted[0];
+    assert!(update > first);
+    assert_eq!(out.latest_seq, Some(update));
+    assert_eq!(
+        message_events(&dir, "m1"),
+        vec![
+            (first, "message.received".to_owned()),
+            (update, "message.updated".to_owned()),
+        ]
+    );
+
+    // Once filled, the same delivery changes nothing and announces nothing.
+    let again = s.ingest_batch(&[decrypted], 3).unwrap();
+    assert_eq!((again.inserted.len(), again.duplicates), (0, 1));
+    assert_eq!(again.latest_seq, None);
+    assert_eq!(message_events(&dir, "m1").len(), 2);
+
     assert_eq!(column::<String>(&dir, "state", "m1"), "present");
     assert_eq!(column::<String>(&dir, "kind", "m1"), "image");
     assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
@@ -334,13 +363,87 @@ fn decrypted_view_once_redelivery_stays_content_free() {
         media: Some(media()),
         ..msg("m1", PN, PN)
     });
-    s.ingest_batch(&[view_once], 2).unwrap();
+    let out = s.ingest_batch(&[view_once], 2).unwrap();
 
+    assert_eq!(out.inserted.len(), 1);
+    assert_eq!(message_events(&dir, "m1")[1].1, "message.updated");
     assert_eq!(column::<String>(&dir, "state", "m1"), "view_once");
     assert_eq!(column::<Option<String>>(&dir, "text", "m1"), None);
     assert_eq!(column::<Option<Vec<u8>>>(&dir, "media_ref", "m1"), None);
     assert_eq!(fts_hits(&dir, "secretcaption"), 0);
     assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn history_redelivery_fills_placeholder_without_a_live_event() {
+    let (dir, mut s) = setup();
+    let placeholder = input(IncomingMessage {
+        kind: MessageKind::Undecryptable,
+        ..msg("m1", PN, PN)
+    });
+    let first = s.ingest_batch(&[placeholder], 1).unwrap().inserted[0];
+    let history = input(IncomingMessage {
+        origin: Origin::History,
+        ..msg("m1", PN, PN)
+    });
+    let out = s.ingest_batch(&[history], 2).unwrap();
+
+    assert!(out.inserted.is_empty());
+    assert_eq!(out.latest_seq, None);
+    assert_eq!(single_message_seq(&dir, "m1"), first);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
+    assert_eq!(column::<String>(&dir, "text", "m1"), "needle m1");
+    assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn placeholder_and_recovery_in_one_batch_report_both_events() {
+    let (dir, mut s) = setup();
+    let placeholder = input(IncomingMessage {
+        kind: MessageKind::Undecryptable,
+        ..msg("m1", PN, PN)
+    });
+    let out = s.ingest_batch(&[placeholder, live("m1")], 1).unwrap();
+
+    assert_eq!((out.inserted.len(), out.duplicates), (2, 0));
+    assert_eq!(out.latest_seq, Some(out.inserted[1]));
+    let recorded = message_events(&dir, "m1");
+    assert_eq!(
+        recorded[0],
+        (out.inserted[0], "message.received".to_owned())
+    );
+    assert_eq!(recorded[1], (out.inserted[1], "message.updated".to_owned()));
+    assert_eq!(undecryptable(&s), 0);
+}
+
+#[test]
+fn failed_recovery_event_rolls_back_the_fill() {
+    let (dir, mut s) = setup();
+    let placeholder = input(IncomingMessage {
+        kind: MessageKind::Undecryptable,
+        ..msg("m1", PN, PN)
+    });
+    s.ingest_batch(&[placeholder], 1).unwrap();
+    let conn = db(&dir);
+    conn.execute_batch(
+        "CREATE TRIGGER fail_update BEFORE INSERT ON events
+         WHEN new.type = 'message.updated'
+         BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+    )
+    .unwrap();
+
+    assert!(s.ingest_batch(&[live("m1")], 2).is_err());
+
+    assert_eq!(column::<String>(&dir, "state", "m1"), "undecryptable");
+    assert_eq!(column::<Option<String>>(&dir, "text", "m1"), None);
+    assert_eq!(fts_hits(&dir, "needle"), 0);
+    assert_eq!(undecryptable(&s), 1);
+    assert_eq!(events(&dir), 1);
+    assert_fts_consistent(&dir);
+
+    conn.execute_batch("DROP TRIGGER fail_update").unwrap();
+    assert_eq!(s.ingest_batch(&[live("m1")], 3).unwrap().inserted.len(), 1);
+    assert_eq!(column::<String>(&dir, "state", "m1"), "present");
 }
 
 #[test]
@@ -379,6 +482,11 @@ fn undecryptable_redelivery_leaves_a_placeholder_alone() {
     s.ingest_batch(&[placeholder], 2).unwrap();
     assert_eq!(column::<String>(&dir, "state", "m1"), "undecryptable");
     assert_eq!(undecryptable(&s), 1);
+    assert_eq!(
+        events(&dir),
+        1,
+        "nothing was recovered, so nothing to announce"
+    );
 }
 
 #[test]
@@ -1219,6 +1327,54 @@ fn allowlist_rejects_a_non_numeric_device_suffix() {
         s.is_allowlisted(&work(), "15551234567:12@s.whatsapp.net")
             .unwrap()
     );
+}
+
+#[test]
+fn conflicting_mapping_never_expands_a_phone_allowlist() {
+    let (_dir, mut s) = setup();
+    s.allowlist_add(&work(), &ChatRef::parse(PN).unwrap())
+        .unwrap();
+    s.learn_identity(&work(), PN, LID).unwrap();
+    assert!(s.is_allowlisted(&work(), LID).unwrap(), "real mapping");
+
+    // Direct, and through alt fields on an ingested message.
+    s.learn_identity(&work(), PN, OTHER_LID).unwrap();
+    let conflicting = input(IncomingMessage {
+        chat_alt: Some(OTHER_LID.to_owned()),
+        sender_alt: Some(OTHER_LID.to_owned()),
+        ..msg("m1", PN, PN)
+    });
+    s.ingest_batch(&[conflicting], 1).unwrap();
+
+    assert!(!s.is_allowlisted(&work(), OTHER_LID).unwrap());
+    assert!(!s.is_allowlisted(&work(), "111222333:4@lid").unwrap());
+    assert!(s.is_allowlisted(&work(), PN).unwrap());
+    assert!(s.is_allowlisted(&work(), LID).unwrap());
+}
+
+#[test]
+fn conflicting_mapping_never_expands_a_lid_allowlist() {
+    let (_dir, mut s) = setup();
+    s.allowlist_add(&work(), &ChatRef::parse(LID).unwrap())
+        .unwrap();
+    s.learn_identity(&work(), PN, LID).unwrap();
+    assert!(s.is_allowlisted(&work(), PN).unwrap(), "real mapping");
+
+    s.learn_identity(&work(), OTHER_PN, LID).unwrap();
+    let conflicting = input(IncomingMessage {
+        chat_alt: Some(LID.to_owned()),
+        sender_alt: Some(LID.to_owned()),
+        ..msg("m1", OTHER_PN, OTHER_PN)
+    });
+    s.ingest_batch(&[conflicting], 1).unwrap();
+
+    assert!(!s.is_allowlisted(&work(), OTHER_PN).unwrap());
+    assert!(
+        !s.is_allowlisted(&work(), "15557654321:2@s.whatsapp.net")
+            .unwrap()
+    );
+    assert!(s.is_allowlisted(&work(), LID).unwrap());
+    assert!(s.is_allowlisted(&work(), PN).unwrap());
 }
 
 // ---- mutations ----

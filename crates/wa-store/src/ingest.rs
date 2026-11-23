@@ -14,8 +14,10 @@ const STATE_VIEW_ONCE: &str = "view_once";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestOutcome {
-    /// Seqs of the `message.received` events this batch added and kept.
+    /// Seqs of the events this batch added and kept: `message.received` for a
+    /// new message, `message.updated` for a placeholder filled by a retry.
     pub inserted: Vec<Seq>,
+    /// Deliveries that changed no message.
     pub duplicates: usize,
     /// Highest seq this batch wrote, for waking subscribers after commit.
     pub latest_seq: Option<Seq>,
@@ -30,7 +32,8 @@ pub struct MutationOutcome {
 }
 
 enum Stored {
-    New(Option<Seq>),
+    /// A new row, or a placeholder filled by a retry, with its event if live.
+    Written(Option<Seq>),
     Duplicate,
 }
 
@@ -193,18 +196,22 @@ fn store_message(
         )
         .optional()?;
     let Some(row) = row else {
+        if state == STATE_UNDECRYPTABLE {
+            return Ok(Stored::Duplicate);
+        }
         // A retry can decrypt what the first delivery couldn't. Only a
         // placeholder is filled: stored content and tombstones never change on
-        // replay. The original event stays, and reads the row's new content.
-        if state != STATE_UNDECRYPTABLE {
-            let filled = conn
-                .prepare_cached(
-                    "UPDATE messages SET state = ?5, kind = ?6, text = ?7, quoted_id = ?8,
-                         media_mime = ?9, media_size = ?10, media_ref = ?11
-                     WHERE account = ?1 AND canonical_chat = ?2 AND canonical_sender = ?3
-                       AND msg_id = ?4 AND state = 'undecryptable'",
-                )?
-                .execute(params![
+        // replay. Matching on the state makes a further redelivery a no-op.
+        let filled: Option<i64> = conn
+            .prepare_cached(
+                "UPDATE messages SET state = ?5, kind = ?6, text = ?7, quoted_id = ?8,
+                     media_mime = ?9, media_size = ?10, media_ref = ?11
+                 WHERE account = ?1 AND canonical_chat = ?2 AND canonical_sender = ?3
+                   AND msg_id = ?4 AND state = 'undecryptable'
+                 RETURNING id",
+            )?
+            .query_row(
+                params![
                     account,
                     canonical_chat,
                     canonical_sender,
@@ -216,16 +223,20 @@ fn store_message(
                     media.map(|x| x.mime.as_str()),
                     media_size,
                     media.map(|x| x.media_ref.as_slice()),
-                ])?;
-            if filled > 0 {
-                conn.prepare_cached(
-                    "UPDATE accounts SET undecryptable = max(undecryptable - 1, 0)
-                     WHERE label = ?1",
-                )?
-                .execute([account])?;
-            }
-        }
-        return Ok(Stored::Duplicate);
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(filled) = filled else {
+            return Ok(Stored::Duplicate);
+        };
+        conn.prepare_cached(
+            "UPDATE accounts SET undecryptable = max(undecryptable - 1, 0) WHERE label = ?1",
+        )?
+        .execute([account])?;
+        // A consumer may already hold the placeholder, so tell it content arrived.
+        let seq = append_event(conn, m, "message.updated", filled, now_ms)?;
+        return Ok(Stored::Written(seq));
     };
 
     if state == STATE_UNDECRYPTABLE {
@@ -234,17 +245,31 @@ fn store_message(
         )?
         .execute([account])?;
     }
+    let seq = append_event(conn, m, "message.received", row, now_ms)?;
+    Ok(Stored::Written(seq))
+}
+
+/// Appends a live event for `row`. History never creates one. The event
+/// references the row and copies no content, so a purge reaches it.
+fn append_event(
+    conn: &Connection,
+    m: &IncomingMessage,
+    event_type: &str,
+    row: i64,
+    now_ms: i64,
+) -> Result<Option<Seq>, StoreError> {
     if m.origin == Origin::History {
-        return Ok(Stored::New(None));
+        return Ok(None);
     }
-    // The event references the row and copies no content, so a purge reaches it.
     let seq: i64 = conn
         .prepare_cached(
             "INSERT INTO events (type, account, message_id, ts_ms)
-             VALUES ('message.received', ?1, ?2, ?3) RETURNING seq",
+             VALUES (?1, ?2, ?3, ?4) RETURNING seq",
         )?
-        .query_row(params![account, row, now_ms], |r| r.get(0))?;
-    Ok(Stored::New(Some(Seq(seq))))
+        .query_row(params![event_type, m.account.as_str(), row, now_ms], |r| {
+            r.get(0)
+        })?;
+    Ok(Some(Seq(seq)))
 }
 
 impl Store {
@@ -278,8 +303,8 @@ impl Store {
         for input in batch {
             match input {
                 SessionInput::Message(m) => match store_message(&tx, m, now_ms)? {
-                    Stored::New(Some(seq)) => added.push(seq),
-                    Stored::New(None) => {}
+                    Stored::Written(Some(seq)) => added.push(seq),
+                    Stored::Written(None) => {}
                     Stored::Duplicate => outcome.duplicates += 1,
                 },
                 SessionInput::Mutation(m) => {
