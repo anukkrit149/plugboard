@@ -3,6 +3,7 @@
 
 #[cfg(feature = "fake")]
 mod fake;
+pub mod real;
 mod traits;
 
 #[cfg(feature = "fake")]
