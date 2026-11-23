@@ -225,8 +225,10 @@ async fn daemon_log_contains_no_seeded_secrets() {
     store
         .set_account_status(&work, &AccountStatus::Connected, 1)
         .unwrap();
+    let fresh = AccountLabel::parse("fresh").unwrap();
+    store.add_account(&fresh, Some("15551234567")).unwrap();
     let (_, token) = store
-        .create_grant("/project", std::slice::from_ref(&work), true)
+        .create_grant("/project", &[work.clone(), fresh.clone()], true)
         .unwrap();
     drop(store);
     let factory = Arc::new(FakeSessionFactory::default());
@@ -270,9 +272,7 @@ async fn daemon_log_contains_no_seeded_secrets() {
     .await
     .unwrap();
     let code = client
-        .bridge(BridgeRequest::LinkAccount {
-            label: work.clone(),
-        })
+        .bridge(BridgeRequest::LinkAccount { label: fresh })
         .await
         .unwrap();
     assert_eq!(code["code"], "FAKE1234");

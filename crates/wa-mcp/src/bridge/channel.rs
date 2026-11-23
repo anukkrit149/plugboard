@@ -113,6 +113,10 @@ impl Channel {
             let account = found["account"]
                 .as_str()
                 .and_then(|label| AccountLabel::parse(label).ok());
+            // Nothing matched: resume after what was scanned instead of rescanning.
+            if count == 0 {
+                last = Seq(last.0.max(latest.0));
+            }
             if let Some(account) = account.filter(|_| count > 0 && latest.0 > last.0) {
                 let note = doorbell(&self.subscription, &account, count, latest);
                 if peer

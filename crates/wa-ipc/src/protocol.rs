@@ -177,6 +177,15 @@ pub enum AdminRequest {
     Disconnect {
         project: String,
     },
+    /// Restarts an account stopped as replaced or outdated.
+    Reconnect {
+        label: AccountLabel,
+    },
+    /// Finds chats on any account, for choosing allowlist entries.
+    ListChats {
+        account: Option<AccountLabel>,
+        query: Option<String>,
+    },
     Status,
     OutboxList,
     OutboxApprove {

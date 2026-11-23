@@ -340,3 +340,40 @@ async fn start_all_skips_unlinked_and_logged_out() {
     assert_eq!(r.factory.session(&gone).runs(), 0);
     r.sup.stop(&linked).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn long_outage_alerts_once() {
+    let r = rig(&["work"]).await;
+    let work = label("work");
+    let fake = r.factory.session(&work);
+    r.sup.start(&work).await.unwrap();
+    wait_status(&r.sup, &work, AccountStatus::Connected).await;
+    fake.set_online(false);
+    wait_status(&r.sup, &work, AccountStatus::Reconnecting).await;
+    tokio::time::sleep(Duration::from_secs(29 * 60)).await;
+    assert!(r.notifier.notes().is_empty());
+    tokio::time::sleep(Duration::from_secs(3 * 60)).await;
+    assert_eq!(r.notifier.notes().len(), 1);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(r.notifier.notes().len(), 1);
+    r.sup.stop(&work).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_all_leaves_replaced_and_outdated_stopped() {
+    let r = rig(&["replaced", "outdated"]).await;
+    let (a, b) = (label("replaced"), label("outdated"));
+    for (l, status) in [
+        (a.clone(), AccountStatus::Replaced),
+        (b.clone(), AccountStatus::Outdated),
+    ] {
+        r.store
+            .call(move |s| s.set_account_status(&l, &status, 1))
+            .await
+            .unwrap();
+    }
+    r.sup.start_all().await.unwrap();
+    settle().await;
+    assert_eq!(r.factory.session(&a).runs(), 0);
+    assert_eq!(r.factory.session(&b).runs(), 0);
+}

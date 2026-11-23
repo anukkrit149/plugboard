@@ -252,6 +252,36 @@ impl Store {
         cursor: Option<&str>,
     ) -> Result<Page<ChatView>, StoreError> {
         let accounts = scope(g, account)?;
+        self.chats_in(&accounts, query, limit, cursor)
+    }
+
+    /// Chats on any account, so the owner can choose allowlist entries. Only the
+    /// owner's CLI reaches this; agents always go through a grant.
+    pub fn admin_list_chats(
+        &self,
+        account: Option<&AccountLabel>,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<Page<ChatView>, StoreError> {
+        let labels: Vec<String> = match account {
+            Some(label) => vec![label.as_str().to_owned()],
+            None => self
+                .list_accounts()?
+                .iter()
+                .map(|row| row.label.as_str().to_owned())
+                .collect(),
+        };
+        let accounts = serde_json::to_string(&labels).map_err(|_| StoreError::InvalidState)?;
+        self.chats_in(&accounts, query, limit, None)
+    }
+
+    fn chats_in(
+        &self,
+        accounts: &str,
+        query: Option<&str>,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<ChatView>, StoreError> {
         let limit = clamp_limit(limit);
         let offset: i64 = match cursor {
             None => 0,

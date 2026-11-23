@@ -6,7 +6,7 @@ use wa_daemon::{
     spawn_sweeper,
 };
 use wa_domain::{
-    AccountLabel, EventFilter, Grant, IncomingMessage, MessageKind, Mutation, Origin, Seq,
+    AccountLabel, ChatRef, EventFilter, Grant, IncomingMessage, MessageKind, Mutation, Origin, Seq,
     SessionInput,
 };
 use wa_session::{FakeSession, SessionExit, SessionSink, WhatsAppSession};
@@ -324,6 +324,46 @@ async fn learned_identity_reaches_store() {
     r.sink.on_identity(PN.to_owned(), LID.to_owned()).await;
     let aliases = r.store.call(|s| s.aliases_for(&work(), LID)).await.unwrap();
     assert!(aliases.iter().any(|a| a == PN));
+}
+
+#[tokio::test]
+async fn wait_and_watch_continue_past_a_long_unmatched_run() {
+    let r = rig();
+    let other = "15559876543@s.whatsapp.net";
+    let (grant, filter) = (
+        r.grant.clone(),
+        EventFilter {
+            chats: Some(vec![ChatRef::parse(other).unwrap()]),
+            ..EventFilter::default()
+        },
+    );
+    r.store
+        .call(move |s| s.create_subscription(&grant, "filtered", filter))
+        .await
+        .unwrap();
+    let noise: Vec<_> = (0..2_100).map(|i| live(&format!("n{i}"))).collect();
+    r.sink.on_batch(noise).await.unwrap();
+    let wanted = SessionInput::Message(IncomingMessage {
+        chat: other.to_owned(),
+        sender: other.to_owned(),
+        ..match live("wanted") {
+            SessionInput::Message(m) => m,
+            _ => unreachable!(),
+        }
+    });
+    r.sink.on_batch(vec![wanted]).await.unwrap();
+    let (count, _, _) = r
+        .router
+        .watch(&r.grant, "filtered", Seq(0), Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let batch = r
+        .router
+        .wait(&r.grant, "filtered", "h", None, Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert_eq!(event_ids(&batch), ["wanted"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -3,11 +3,11 @@
 
 use crate::{Clock, DaemonError, Notifier};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use wa_domain::{AccountLabel, AccountStatus, Seq, SessionInput};
@@ -22,12 +22,15 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const ALERT_AFTER_FAILURES: u32 = 5;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const PAIRING_CHANNEL: usize = 16;
+/// Routine reconnects stay quiet. An outage this long tells the owner.
+const OUTAGE_ALERT: Duration = Duration::from_secs(30 * 60);
 
 pub trait SinkFactory: Send + Sync {
     fn sink(&self, label: &AccountLabel) -> Arc<dyn SessionSink>;
 }
 
 type EventCallback = Arc<dyn Fn(Seq) + Send + Sync>;
+type StatusWrite = (AccountLabel, AccountStatus, Option<oneshot::Sender<()>>);
 
 struct Slot {
     session: Arc<dyn WhatsAppSession>,
@@ -36,9 +39,12 @@ struct Slot {
     stop: watch::Sender<bool>,
     running: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
+    watchdog: Option<AbortHandle>,
 }
 
 struct Inner {
+    me: Weak<Inner>,
+    runtime: tokio::runtime::Handle,
     factory: Arc<dyn SessionFactory>,
     store: StoreHandle,
     paths: Paths,
@@ -46,7 +52,10 @@ struct Inner {
     clock: Arc<dyn Clock>,
     sinks: Arc<dyn SinkFactory>,
     slots: Mutex<HashMap<String, Slot>>,
-    status_tx: mpsc::UnboundedSender<(AccountLabel, AccountStatus)>,
+    status_tx: mpsc::UnboundedSender<StatusWrite>,
+    /// Accounts being linked. Their stored status stays `Linking` until it ends,
+    /// so a crash mid-pairing can't look like a linked account.
+    pairing: Mutex<HashSet<String>>,
 }
 
 /// Owner-visible conditions. Routine reconnects, such as after sleep, stay quiet.
@@ -55,7 +64,9 @@ fn alert_text(status: &AccountStatus) -> Option<&'static str> {
         AccountStatus::LoggedOut => Some("was logged out. Run wa-mcp login to relink it."),
         AccountStatus::TempBanned { .. } => Some("is temporarily banned. Sends are paused."),
         AccountStatus::Outdated => Some("needs a wa-mcp upgrade."),
-        AccountStatus::Replaced => Some("was replaced by another client and has stopped."),
+        AccountStatus::Replaced => {
+            Some("was replaced by another client and has stopped. Run wa-mcp reconnect to resume.")
+        }
         _ => None,
     }
 }
@@ -70,12 +81,62 @@ impl Inner {
             return;
         }
         slot.status = Some(status.clone());
+        if self
+            .pairing
+            .lock()
+            .expect("pairing lock")
+            .contains(label.as_str())
+        {
+            return;
+        }
+        match status {
+            AccountStatus::Connecting | AccountStatus::Reconnecting => {
+                if slot.watchdog.is_none() {
+                    slot.watchdog = Some(self.arm_watchdog(label));
+                }
+            }
+            _ => {
+                if let Some(watchdog) = slot.watchdog.take() {
+                    watchdog.abort();
+                }
+            }
+        }
         drop(slots);
         if let Some(text) = alert_text(&status) {
             self.notifier
                 .notify("WhatsApp MCP", &format!("{} {text}", label.as_str()));
         }
-        let _ = self.status_tx.send((label.clone(), status));
+        let _ = self.status_tx.send((label.clone(), status, None));
+    }
+
+    /// Alerts once if the account is still down after `OUTAGE_ALERT`.
+    fn arm_watchdog(&self, label: &AccountLabel) -> AbortHandle {
+        let (me, label) = (self.me.clone(), label.clone());
+        self.runtime
+            .spawn(async move {
+                tokio::time::sleep(OUTAGE_ALERT).await;
+                let Some(inner) = me.upgrade() else {
+                    return;
+                };
+                let down = inner
+                    .slots
+                    .lock()
+                    .expect("slots lock")
+                    .get(label.as_str())
+                    .is_some_and(|slot| {
+                        matches!(
+                            slot.status,
+                            Some(AccountStatus::Connecting | AccountStatus::Reconnecting)
+                        ) && slot.task.as_ref().is_some_and(|task| !task.is_finished())
+                    });
+                if down {
+                    inner.notifier.notify(
+                        "WhatsApp MCP",
+                        &format!("{} has been offline for 30 minutes.", label.as_str()),
+                    );
+                }
+            })
+            .abort_handle()
     }
 
     fn publish_pairing(&self, label: &AccountLabel, event: PairingEvent) {
@@ -242,14 +303,14 @@ impl Supervisor {
         clock: Arc<dyn Clock>,
         sinks: Arc<dyn SinkFactory>,
     ) -> Self {
-        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<StatusWrite>();
         let on_event: Arc<Mutex<Option<EventCallback>>> = Arc::default();
         // One writer keeps status events in the order they happened.
         let writer_store = store.clone();
         let writer_clock = Arc::clone(&clock);
         let writer_event = Arc::clone(&on_event);
         tokio::spawn(async move {
-            while let Some((label, status)) = status_rx.recv().await {
+            while let Some((label, status, done)) = status_rx.recv().await {
                 let now = writer_clock.now_ms();
                 let account: AccountLabel = label;
                 let result = writer_store
@@ -264,10 +325,16 @@ impl Supervisor {
                     }
                     Err(_) => tracing::warn!("could not record an account status"),
                 }
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
             }
         });
+        let runtime = tokio::runtime::Handle::current();
         Self {
-            inner: Arc::new(Inner {
+            inner: Arc::new_cyclic(|me: &Weak<Inner>| Inner {
+                me: me.clone(),
+                runtime,
                 factory,
                 store,
                 paths,
@@ -276,6 +343,7 @@ impl Supervisor {
                 sinks,
                 slots: Mutex::new(HashMap::new()),
                 status_tx,
+                pairing: Mutex::new(HashSet::new()),
             }),
             on_event,
         }
@@ -287,7 +355,8 @@ impl Supervisor {
     }
 
     /// Starts every linked account. Unlinked and logged-out accounts wait for
-    /// `login`, and a current ban is waited out first.
+    /// `login`, replaced and outdated ones wait for `reconnect`, and a current
+    /// ban is waited out first.
     pub async fn start_all(&self) -> Result<(), DaemonError> {
         let rows = self
             .inner
@@ -297,7 +366,11 @@ impl Supervisor {
             .map_err(DaemonError::Store)?;
         for row in rows {
             match row.status {
-                AccountStatus::Unlinked | AccountStatus::LoggedOut | AccountStatus::Linking => {}
+                AccountStatus::Unlinked
+                | AccountStatus::LoggedOut
+                | AccountStatus::Linking
+                | AccountStatus::Replaced
+                | AccountStatus::Outdated => {}
                 AccountStatus::TempBanned { until_ms } => {
                     self.spawn(&row.label, Some(until_ms));
                 }
@@ -343,6 +416,12 @@ impl Supervisor {
             |s| s.pairing.clone(),
         );
         let status = slots.get(label.as_str()).and_then(|s| s.status.clone());
+        if let Some(watchdog) = slots
+            .get_mut(label.as_str())
+            .and_then(|slot| slot.watchdog.take())
+        {
+            watchdog.abort();
+        }
         let sink: Arc<dyn SessionSink> = Arc::new(SupervisedSink {
             label: label.clone(),
             inner: Arc::clone(&self.inner),
@@ -366,6 +445,7 @@ impl Supervisor {
                 stop,
                 running,
                 task: Some(task),
+                watchdog: None,
             },
         );
     }
@@ -392,6 +472,76 @@ impl Supervisor {
         {
             task.abort();
         }
+        // After the task ends, so a late status can't leave a timer running.
+        let mut slots = self.inner.slots.lock().expect("slots lock");
+        if let Some(watchdog) = slots
+            .get_mut(label.as_str())
+            .and_then(|slot| slot.watchdog.take())
+        {
+            watchdog.abort();
+        }
+    }
+
+    pub fn is_pairing(&self, label: &AccountLabel) -> bool {
+        self.inner
+            .pairing
+            .lock()
+            .expect("pairing lock")
+            .contains(label.as_str())
+    }
+
+    /// Claims an account for linking. False if a pairing is already under way.
+    pub fn claim_pairing(&self, label: &AccountLabel) -> bool {
+        self.inner
+            .pairing
+            .lock()
+            .expect("pairing lock")
+            .insert(label.as_str().to_owned())
+    }
+
+    pub fn release_pairing(&self, label: &AccountLabel) {
+        self.inner
+            .pairing
+            .lock()
+            .expect("pairing lock")
+            .remove(label.as_str());
+    }
+
+    /// Records a status without alerting and returns once it is stored.
+    pub async fn set_status_quietly(&self, label: &AccountLabel, status: AccountStatus) {
+        if let Some(slot) = self
+            .inner
+            .slots
+            .lock()
+            .expect("slots lock")
+            .get_mut(label.as_str())
+        {
+            slot.status = Some(status.clone());
+        }
+        let (done, stored) = oneshot::channel();
+        if self
+            .inner
+            .status_tx
+            .send((label.clone(), status, Some(done)))
+            .is_ok()
+        {
+            let _ = stored.await;
+        }
+    }
+
+    /// Ends a successful pairing and stores the session's current status.
+    pub async fn finish_pairing(&self, label: &AccountLabel) {
+        self.release_pairing(label);
+        if let Some(status) = self.status(label) {
+            self.set_status_quietly(label, status).await;
+        }
+    }
+
+    /// Stops an unfinished pairing and puts back the status it started from.
+    pub async fn abandon_pairing(&self, label: &AccountLabel, prior: AccountStatus) {
+        self.stop(label).await;
+        self.release_pairing(label);
+        self.set_status_quietly(label, prior).await;
     }
 
     pub fn session(&self, label: &AccountLabel) -> Option<Arc<dyn WhatsAppSession>> {

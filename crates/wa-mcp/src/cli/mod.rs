@@ -15,7 +15,7 @@ pub use install::{
     uninstall,
 };
 pub use logging::{file_subscriber, log_level};
-pub use outbox::{allowlist_warning, render_outbox};
+pub use outbox::{allowlist_removed_message, allowlist_warning, render_chats, render_outbox};
 pub use status::{render_status, sanitize};
 
 use crate::bridge::{serve_channel_stdio, serve_stdio};
@@ -64,6 +64,15 @@ enum Command {
         label: String,
         #[arg(long)]
         phone: bool,
+    },
+    /// Resume an account that was replaced by another client or was outdated.
+    Reconnect { label: String },
+    /// Find chats and their IDs, for example to allowlist a group.
+    Chats {
+        /// Part of a chat name or ID.
+        query: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Unlink an account and delete its keys (Touch ID).
     Logout { label: String },
@@ -294,6 +303,27 @@ pub async fn run() -> anyhow::Result<()> {
             print_lines(connect::disconnect(&runner, &env, &project_dir()?).await?);
             Ok(())
         }
+        Command::Reconnect { label: name } => {
+            admin(
+                &Paths::resolve()?,
+                AdminRequest::Reconnect {
+                    label: label(&name)?,
+                },
+            )
+            .await?;
+            println!("Reconnecting {name}.");
+            Ok(())
+        }
+        Command::Chats { query, account } => {
+            let account = account.as_deref().map(label).transpose()?;
+            let found = admin(
+                &Paths::resolve()?,
+                AdminRequest::ListChats { account, query },
+            )
+            .await?;
+            println!("{}", render_chats(&found));
+            Ok(())
+        }
         Command::Status => {
             let status = admin(&Paths::resolve()?, AdminRequest::Status).await?;
             println!("{}", render_status(&status));
@@ -366,7 +396,7 @@ pub async fn run() -> anyhow::Result<()> {
                     println!("Added to the allowlist.");
                 }
                 AllowlistCommand::Remove { account, chat: raw } => {
-                    admin(
+                    let result = admin(
                         &paths,
                         AdminRequest::AllowlistRemove {
                             account: label(&account)?,
@@ -374,7 +404,7 @@ pub async fn run() -> anyhow::Result<()> {
                         },
                     )
                     .await?;
-                    println!("Removed from the allowlist.");
+                    println!("{}", allowlist_removed_message(&result));
                 }
             }
             Ok(())

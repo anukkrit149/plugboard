@@ -1,5 +1,6 @@
 //! Request handling. Agent requests are always scoped by the grant.
 
+use crate::media::{self, DownloadSlots, MEDIA_QUOTA_BYTES};
 use crate::{
     AuthError, Clock, DaemonError, EventRouter, GateError, OwnerAuth, SendGate, Supervisor,
 };
@@ -24,6 +25,7 @@ const CONNECT_RETRIES: u32 = 40;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(250);
 const DEFAULT_WAIT_SECS: u64 = 50;
 const DEFAULT_LIMIT: u32 = 50;
+const DOWNLOAD_RETRY_MS: u64 = 2_000;
 
 pub(crate) fn internal() -> IpcError {
     IpcError::new(
@@ -107,6 +109,7 @@ fn batch_json(batch: &EventBatch) -> Result<Value, IpcError> {
     Ok(json!({
         "events": to_json(&batch.events)?,
         "truncated": batch.truncated,
+        "more_pending": batch.more_pending,
         "latest_seq": batch.latest_seq.0,
     }))
 }
@@ -144,20 +147,20 @@ fn pairing_json(event: &PairingEvent) -> Value {
     }
 }
 
-/// The extension comes from a known media type. The sender's filename is never used.
-fn extension(mime: &str) -> &'static str {
-    match mime.split(';').next().unwrap_or("").trim() {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "audio/ogg" => "ogg",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
-        "application/pdf" => "pdf",
-        "text/plain" => "txt",
-        _ => "bin",
+/// How a request relates to pairing on this account.
+enum Claim {
+    /// This request owns the pairing. Holds the status to restore if it fails.
+    New(AccountStatus),
+    Joined,
+}
+
+/// Only an account with no live link may start pairing.
+fn pairable(status: &AccountStatus) -> Result<(), IpcError> {
+    match status {
+        AccountStatus::Unlinked | AccountStatus::LoggedOut | AccountStatus::Linking => Ok(()),
+        _ => Err(invalid(
+            "this account is already linked. Run `wa-mcp logout` before linking it again.",
+        )),
     }
 }
 
@@ -176,6 +179,7 @@ pub(crate) struct Service {
     clock: Arc<dyn Clock>,
     paths: Paths,
     link_attempts: Mutex<HashMap<String, Vec<i64>>>,
+    downloads: Arc<DownloadSlots>,
 }
 
 impl Service {
@@ -197,6 +201,7 @@ impl Service {
             clock,
             paths,
             link_attempts: Mutex::new(HashMap::new()),
+            downloads: Arc::default(),
         }
     }
 
@@ -464,21 +469,66 @@ impl Service {
                 StoreError::InvalidState => invalid("this message has no downloadable media"),
                 other => store_error(other),
             })?;
+        let (mime, ext) = media::canonical(&media.mime);
+        let Some(_slot) = self.downloads.try_begin(row, grant_id) else {
+            return Err(IpcError {
+                code: ErrorCode::RateLimited,
+                message: "another download is in progress; try again shortly".to_owned(),
+                retry_after_ms: Some(DOWNLOAD_RETRY_MS),
+            });
+        };
+        let known = self
+            .store
+            .call(move |s| s.media_file_for(row, grant_id))
+            .await
+            .map_err(store_error)?;
+        if let Some(path) = known {
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) if meta.is_file() => {
+                    return Ok(json!({
+                        "path": path.to_string_lossy(),
+                        "mime": mime,
+                        "size": meta.len(),
+                    }));
+                }
+                _ => self
+                    .store
+                    .call(move |s| s.forget_media_file(&path))
+                    .await
+                    .map_err(store_error)?,
+            }
+        }
+        let quota_full = || IpcError::new(ErrorCode::Unavailable, "the media cache is full");
+        let dir = self.paths.grant_media(grant_id);
+        let scanned = dir.clone();
+        let used = tokio::task::spawn_blocking(move || media::used_bytes(&scanned))
+            .await
+            .map_err(|_| internal())?;
+        if used.saturating_add(media.size) > MEDIA_QUOTA_BYTES {
+            return Err(quota_full());
+        }
         let session = self
             .supervisor
             .session(&account)
             .ok_or_else(|| IpcError::new(ErrorCode::Unavailable, "the account is not connected"))?;
-        let dir = self.paths.grant_media(grant_id);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .map_err(|_| internal())?;
-        let path: PathBuf = dir.join(format!("{}.{}", random_name()?, extension(&media.mime)));
-        let size = session
-            .download_media(&media, &path)
-            .await
-            .map_err(|e| daemon_error(DaemonError::Session(e)))?;
+        let path: PathBuf = dir.join(format!("{}.{ext}", random_name()?));
+        let size = match session.download_media(&media, &path).await {
+            Ok(size) => size,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(daemon_error(DaemonError::Session(e)));
+            }
+        };
+        // The sender's declared size can be wrong, so check what actually arrived.
+        if used.saturating_add(size) > MEDIA_QUOTA_BYTES {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(quota_full());
+        }
         let now = self.clock.now_ms();
         let recorded = path.clone();
         // If the message was deleted during the download, the file must not stay.
@@ -492,7 +542,7 @@ impl Service {
         }
         Ok(json!({
             "path": path.to_string_lossy(),
-            "mime": media.mime,
+            "mime": mime,
             "size": size,
         }))
     }
@@ -529,26 +579,63 @@ impl Service {
         ))
     }
 
-    /// Only for a label the owner created, with its stored number, in this grant,
-    /// so a malicious message can't send pairing prompts to arbitrary people.
-    async fn link_account(&self, g: Grant, label: AccountLabel) -> Result<Value, IpcError> {
-        if !g.accounts.contains(&label) {
-            return Err(store_error(StoreError::AccountNotGranted));
+    fn current_status(&self, row: &AccountRow) -> AccountStatus {
+        self.supervisor
+            .status(&row.label)
+            .unwrap_or_else(|| row.status.clone())
+    }
+
+    async fn delete_protocol_files(&self, label: &AccountLabel) {
+        let db = self.paths.protocol_db(label);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db.clone().into_os_string();
+            path.push(suffix);
+            let _ = tokio::fs::remove_file(PathBuf::from(path)).await;
         }
-        let row = self.account_row(&label).await?;
-        let phone = row
-            .phone
-            .clone()
-            .ok_or_else(|| invalid("this account has no stored phone number"))?;
-        self.allow_link_attempt(&label)?;
-        let was_connected = row.status == AccountStatus::Connected;
-        self.supervisor.start(&label).await.map_err(daemon_error)?;
-        let mut events = self
-            .supervisor
-            .pairing_events(&label)
-            .ok_or_else(internal)?;
-        self.request_pair_code(&label, &phone).await?;
-        let code = tokio::time::timeout(PAIR_CODE_WAIT, async {
+    }
+
+    /// Takes the account for pairing. Keys from a logged-out or interrupted link
+    /// are removed first, because WhatsApp would reject them.
+    async fn claim_pairing(&self, row: &AccountRow, may_join: bool) -> Result<Claim, IpcError> {
+        let label = &row.label;
+        if !self.supervisor.is_pairing(label) {
+            pairable(&self.current_status(row))?;
+        }
+        if !self.supervisor.claim_pairing(label) {
+            return if may_join {
+                Ok(Claim::Joined)
+            } else {
+                Err(invalid("pairing is already in progress for this account"))
+            };
+        }
+        let status = self.current_status(row);
+        if let Err(e) = pairable(&status) {
+            self.supervisor.release_pairing(label);
+            return Err(e);
+        }
+        if status != AccountStatus::Unlinked {
+            self.supervisor.stop(label).await;
+            self.delete_protocol_files(label).await;
+        }
+        self.supervisor
+            .set_status_quietly(label, AccountStatus::Linking)
+            .await;
+        Ok(Claim::New(if status == AccountStatus::Linking {
+            AccountStatus::Unlinked
+        } else {
+            status
+        }))
+    }
+
+    async fn issue_pair_code(
+        &self,
+        label: &AccountLabel,
+        phone: &str,
+    ) -> Result<(String, u32, broadcast::Receiver<PairingEvent>), IpcError> {
+        self.supervisor.start(label).await.map_err(daemon_error)?;
+        let mut events = self.supervisor.pairing_events(label).ok_or_else(internal)?;
+        self.request_pair_code(label, phone).await?;
+        let (code, ttl_secs) = tokio::time::timeout(PAIR_CODE_WAIT, async {
             loop {
                 match events.recv().await {
                     Ok(PairingEvent::Code { code, ttl_secs }) => return Ok((code, ttl_secs)),
@@ -562,16 +649,46 @@ impl Service {
         })
         .await
         .map_err(|_| IpcError::new(ErrorCode::Unavailable, "pair code timed out"))??;
-        if !was_connected {
-            self.stop_if_unlinked(label, events, u64::from(code.1));
+        Ok((code, ttl_secs, events))
+    }
+
+    /// Only for a label the owner created, with its stored number, in this grant,
+    /// so a malicious message can't send pairing prompts to arbitrary people.
+    async fn link_account(&self, g: Grant, label: AccountLabel) -> Result<Value, IpcError> {
+        if !g.accounts.contains(&label) {
+            return Err(store_error(StoreError::AccountNotGranted));
         }
-        Ok(json!({ "code": code.0, "ttl_secs": code.1 }))
+        let row = self.account_row(&label).await?;
+        let phone = row
+            .phone
+            .clone()
+            .ok_or_else(|| invalid("this account has no stored phone number"))?;
+        if !self.supervisor.is_pairing(&label) {
+            pairable(&self.current_status(&row))?;
+        }
+        self.allow_link_attempt(&label)?;
+        let claim = self.claim_pairing(&row, true).await?;
+        match (claim, self.issue_pair_code(&label, &phone).await) {
+            (Claim::New(prior), Ok((code, ttl_secs, events))) => {
+                self.stop_if_unlinked(label, prior, events, u64::from(ttl_secs));
+                Ok(json!({ "code": code, "ttl_secs": ttl_secs }))
+            }
+            (Claim::New(prior), Err(e)) => {
+                self.supervisor.abandon_pairing(&label, prior).await;
+                Err(e)
+            }
+            (Claim::Joined, Ok((code, ttl_secs, _))) => {
+                Ok(json!({ "code": code, "ttl_secs": ttl_secs }))
+            }
+            (Claim::Joined, Err(e)) => Err(e),
+        }
     }
 
     /// An unused code must not leave an unlinked session running.
     fn stop_if_unlinked(
         &self,
         label: AccountLabel,
+        prior: AccountStatus,
         mut events: broadcast::Receiver<PairingEvent>,
         ttl_secs: u64,
     ) {
@@ -588,8 +705,10 @@ impl Service {
             })
             .await
             .unwrap_or(false);
-            if !linked {
-                supervisor.stop(&label).await;
+            if linked {
+                supervisor.finish_pairing(&label).await;
+            } else {
+                supervisor.abandon_pairing(&label, prior).await;
             }
         });
     }
@@ -604,9 +723,6 @@ impl Service {
             return Err(internal());
         };
         let row = self.account_row(&label).await?;
-        if row.status == AccountStatus::Connected {
-            return Err(invalid("this account is already linked"));
-        }
         let phone = if use_phone {
             Some(
                 row.phone
@@ -616,15 +732,37 @@ impl Service {
         } else {
             None
         };
-        self.supervisor.start(&label).await.map_err(daemon_error)?;
-        let mut events = self
-            .supervisor
-            .pairing_events(&label)
-            .ok_or_else(internal)?;
-        if let Some(phone) = phone {
-            self.request_pair_code(&label, &phone).await?;
+        let Claim::New(prior) = self.claim_pairing(&row, false).await? else {
+            return Err(internal());
+        };
+        match self.run_login(&label, phone.as_deref(), &out).await {
+            Ok(true) => {
+                self.supervisor.finish_pairing(&label).await;
+                Ok(json!({ "linked": true }))
+            }
+            Ok(false) => {
+                self.supervisor.abandon_pairing(&label, prior).await;
+                Ok(json!({ "linked": false }))
+            }
+            Err(e) => {
+                self.supervisor.abandon_pairing(&label, prior).await;
+                Err(e)
+            }
         }
-        let outcome = tokio::time::timeout(LOGIN_TIMEOUT, async {
+    }
+
+    async fn run_login(
+        &self,
+        label: &AccountLabel,
+        phone: Option<&str>,
+        out: &mpsc::Sender<Value>,
+    ) -> Result<bool, IpcError> {
+        self.supervisor.start(label).await.map_err(daemon_error)?;
+        let mut events = self.supervisor.pairing_events(label).ok_or_else(internal)?;
+        if let Some(phone) = phone {
+            self.request_pair_code(label, phone).await?;
+        }
+        tokio::time::timeout(LOGIN_TIMEOUT, async {
             loop {
                 tokio::select! {
                     () = out.closed() => return false,
@@ -650,18 +788,26 @@ impl Service {
                 }
             }
         })
-        .await;
-        match outcome {
-            Ok(true) => Ok(json!({ "linked": true })),
-            Ok(false) => {
-                self.supervisor.stop(&label).await;
-                Ok(json!({ "linked": false }))
-            }
-            Err(_) => {
-                self.supervisor.stop(&label).await;
-                Err(IpcError::new(ErrorCode::Unavailable, "login timed out"))
+        .await
+        .map_err(|_| IpcError::new(ErrorCode::Unavailable, "login timed out"))
+    }
+
+    /// Restarts an account that stopped because another client replaced it or
+    /// the protocol version was too old.
+    async fn reconnect(&self, label: AccountLabel) -> Result<Value, IpcError> {
+        let row = self.account_row(&label).await?;
+        match self.current_status(&row) {
+            AccountStatus::Replaced | AccountStatus::Outdated => {}
+            _ => {
+                return Err(invalid(
+                    "only a replaced or outdated account can be reconnected",
+                ));
             }
         }
+        self.supervisor.start(&label).await.map_err(daemon_error)?;
+        self.audit_admin("account.reconnect", Some(label), None)
+            .await;
+        Ok(json!({ "reconnecting": true }))
     }
 
     pub(crate) async fn handle_admin(&self, request: AdminRequest) -> Result<Value, IpcError> {
@@ -701,6 +847,16 @@ impl Service {
                 Ok(json!({ "grant_id": grant.id, "token": token }))
             }
             AdminRequest::Disconnect { project } => self.disconnect(project).await,
+            AdminRequest::Reconnect { label } => self.reconnect(label).await,
+            AdminRequest::ListChats { account, query } => {
+                let page = store
+                    .call(move |s| {
+                        s.admin_list_chats(account.as_ref(), query.as_deref(), DEFAULT_LIMIT)
+                    })
+                    .await
+                    .map_err(store_error)?;
+                page_json(&page)
+            }
             AdminRequest::Status => {
                 let rows = store
                     .call(|s| s.list_accounts())
@@ -824,12 +980,7 @@ impl Service {
             other => daemon_error(DaemonError::Session(other)),
         })?;
         self.supervisor.stop(&label).await;
-        let db = self.paths.protocol_db(&label);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut path = db.clone().into_os_string();
-            path.push(suffix);
-            let _ = tokio::fs::remove_file(PathBuf::from(path)).await;
-        }
+        self.delete_protocol_files(&label).await;
         let (status_label, now) = (label.clone(), self.clock.now_ms());
         self.store
             .call(move |s| s.set_account_status(&status_label, &AccountStatus::LoggedOut, now))

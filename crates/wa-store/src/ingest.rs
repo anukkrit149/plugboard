@@ -403,6 +403,51 @@ impl Store {
 
     /// Stores a batch in one transaction. On any error nothing is written, and
     /// the caller must not acknowledge the batch.
+    /// Records a message this account just sent, so it appears in history. It
+    /// follows the chat's disappearing timer and wakes no subscribers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_own_send(
+        &mut self,
+        account: &wa_domain::AccountLabel,
+        chat: &str,
+        own_jid: &str,
+        id: &str,
+        text: &str,
+        ts_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let timer: Option<u32> = self
+            .conn
+            .prepare_cached(
+                "SELECT disappearing_timer_s FROM chats
+                 WHERE account = ?1 AND canonical_jid = ?2
+                   AND disappearing_timer_s IS NOT NULL
+                 LIMIT 1",
+            )?
+            .query_row(params![account.as_str(), chat], |r| r.get(0))
+            .optional()?;
+        let message = IncomingMessage {
+            account: account.clone(),
+            chat: chat.to_owned(),
+            chat_alt: None,
+            sender: own_jid.to_owned(),
+            sender_alt: None,
+            id: id.to_owned(),
+            ts_ms,
+            from_me: true,
+            is_group: chat.ends_with("@g.us"),
+            display_name: None,
+            kind: MessageKind::Text,
+            text: Some(text.to_owned()),
+            quoted_id: None,
+            media: None,
+            origin: Origin::History,
+            ephemeral_secs: timer,
+        };
+        self.ingest_batch(&[SessionInput::Message(message)], now_ms)?;
+        Ok(())
+    }
+
     pub fn ingest_batch(
         &mut self,
         batch: &[SessionInput],

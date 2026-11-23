@@ -4,6 +4,7 @@ mod clock;
 mod events;
 mod handlers;
 mod ingest;
+mod media;
 mod notify;
 mod owner_auth;
 mod run;

@@ -7,9 +7,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use wa_domain::{
     AccountLabel, AccountStatus, ChatRef, Grant, OutboxState, RateLimiter, RefuseReason,
-    RetryAfterMs, SendContext, SendDecision, decide_send,
+    RetryAfterMs, SendContext, SendDecision, SendMode, decide_send,
 };
-use wa_session::{SendFailure, WhatsAppSession};
+use wa_session::{SendFailure, SentMessage, WhatsAppSession};
 use wa_store::{AuditEntry, OutboxItem, StoreError, StoreHandle};
 
 const LIMITER_WINDOW_MS: i64 = 3_600_000;
@@ -292,6 +292,7 @@ impl SendGate {
             .await
             .unwrap_or_else(|_| Err(SendFailure::Unknown("send timed out".to_owned())));
         let (now, _) = self.now();
+        let sent = outcome.as_ref().ok().cloned();
         let (state, error, message_id, label) = match outcome {
             Ok(sent) => (OutboxState::Sent, None, Some(sent.id), "sent"),
             Err(SendFailure::Rejected(reason)) => {
@@ -308,11 +309,66 @@ impl SendGate {
             .await?;
         self.audit("send.result", a, grant_id, canonical, Some(text), label)
             .await;
+        if let Some(sent) = sent {
+            self.record_sent(a, canonical, text, &sent, session.as_ref())
+                .await;
+        }
         Ok(SubmitResult {
             outbox_id: id,
             state,
             message_id,
         })
+    }
+
+    /// Keeps the agent's own message in history. The send already happened, so
+    /// a failure here is logged and doesn't change the result.
+    async fn record_sent(
+        &self,
+        a: &AccountLabel,
+        canonical: &str,
+        text: &str,
+        sent: &SentMessage,
+        session: &dyn WhatsAppSession,
+    ) {
+        let Some(own_jid) = session.own_jid(canonical) else {
+            tracing::warn!("could not record a sent message: own id unknown");
+            return;
+        };
+        let (now, _) = self.now();
+        let (account, chat, body, id, ts_ms) = (
+            a.clone(),
+            canonical.to_owned(),
+            text.to_owned(),
+            sent.id.clone(),
+            sent.ts_ms,
+        );
+        let recorded = self
+            .store
+            .call(move |s| s.record_own_send(&account, &chat, &own_jid, &id, &body, ts_ms, now))
+            .await;
+        if recorded.is_err() {
+            tracing::warn!("could not record a sent message");
+        }
+    }
+
+    /// The project must still be allowed to send when a held message goes out.
+    async fn recheck_permission(&self, item: &OutboxItem) -> Result<(), GateError> {
+        let (grant_id, account) = (item.grant_id, item.account.clone());
+        let (grant, mode) = self
+            .store
+            .call(move |s| Ok((s.active_grant(grant_id)?, s.send_mode(&account)?)))
+            .await?;
+        let grant = grant.ok_or(GateError::InvalidState)?;
+        if !grant.accounts.contains(&item.account) {
+            return Err(GateError::Refused(RefuseReason::AccountNotGranted));
+        }
+        if !grant.can_send {
+            return Err(GateError::Refused(RefuseReason::NoSendPermission));
+        }
+        if mode == SendMode::Off {
+            return Err(GateError::Refused(RefuseReason::SendsDisabled));
+        }
+        Ok(())
     }
 
     /// Sends a held message after the owner confirms in person.
@@ -326,6 +382,7 @@ impl SendGate {
             return Err(GateError::InvalidState);
         }
         let text = item.text.clone().ok_or(GateError::InvalidState)?;
+        self.recheck_permission(&item).await?;
         let session = self.connected_session(&item.account)?;
         {
             let limiter = self.limiter.lock().await;
@@ -349,6 +406,8 @@ impl SendGate {
                 return Err(GateError::AuthDenied);
             }
         }
+        // Access or policy may have changed while the prompt was open.
+        self.recheck_permission(&item).await?;
         let (now, now_u) = self.now();
         {
             // The prompt can take a while, so the limit is checked again here.

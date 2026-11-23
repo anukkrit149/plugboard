@@ -88,6 +88,11 @@ impl EventRouter {
             if !batch.events.is_empty() || batch.truncated {
                 return Ok(batch);
             }
+            // The scan stopped at its limit, so more of the log is still unread.
+            if batch.more_pending && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+                continue;
+            }
             match tokio::time::timeout_at(deadline, changes.changed()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => return Ok(batch),
@@ -106,19 +111,25 @@ impl EventRouter {
     ) -> Result<(u32, Seq, Option<AccountLabel>), DaemonError> {
         let deadline = Instant::now() + timeout.min(MAX_WAIT);
         let mut changes = self.bus.subscribe();
+        let mut from = after;
         loop {
             changes.borrow_and_update();
             let (grant, subscription) = (g.clone(), name.to_owned());
-            let found = self
+            let peek = self
                 .store
-                .call(move |s| s.peek_detail(&grant, &subscription))
+                .call(move |s| s.peek_from(&grant, &subscription, from, true))
                 .await?;
-            if found.0 > 0 && found.1.0 > after.0 {
-                return Ok(found);
+            if peek.count > 0 {
+                return Ok((peek.count, peek.latest, peek.account));
+            }
+            from = peek.scanned_through;
+            if !peek.reached_end && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+                continue;
             }
             match tokio::time::timeout_at(deadline, changes.changed()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => return Ok(found),
+                Ok(Err(_)) | Err(_) => return Ok((0, from, None)),
             }
         }
     }

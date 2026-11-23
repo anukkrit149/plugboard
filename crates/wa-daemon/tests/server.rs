@@ -457,18 +457,39 @@ async fn socket_is_private() {
 
 #[tokio::test]
 async fn link_account_is_limited() {
-    let r = rig().await;
-    let mut bridge = r.bridge().await;
+    let fresh = AccountLabel::parse("fresh").unwrap();
+    let in_grant = fresh.clone();
+    let r = rig_with(move |s| {
+        s.add_account(&in_grant, Some("15559990000")).unwrap();
+        s.revoke_grant("/project", 2).unwrap();
+    })
+    .await;
+    let token = {
+        let mut s = Store::open(&r.paths.app_db).unwrap();
+        s.create_grant("/project", &[work(), fresh.clone()], true)
+            .unwrap()
+            .1
+    };
+    let mut bridge = IpcClient::connect(
+        &r.paths.socket,
+        Role::Bridge {
+            grant_token: Some(token),
+        },
+    )
+    .await
+    .unwrap();
     for _ in 0..3 {
         let got = bridge
-            .bridge(BridgeRequest::LinkAccount { label: work() })
+            .bridge(BridgeRequest::LinkAccount {
+                label: fresh.clone(),
+            })
             .await
             .unwrap();
         assert_eq!(got["code"], "FAKE1234");
     }
     assert_eq!(
         bridge
-            .bridge(BridgeRequest::LinkAccount { label: work() })
+            .bridge(BridgeRequest::LinkAccount { label: fresh })
             .await
             .unwrap_err()
             .code,

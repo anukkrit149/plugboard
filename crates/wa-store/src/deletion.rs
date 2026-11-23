@@ -416,11 +416,21 @@ impl Store {
         let path: Option<String> = self
             .conn
             .prepare_cached(
-                "SELECT path FROM media_files WHERE message_id = ?1 AND grant_id = ?2 LIMIT 1",
+                "SELECT path FROM media_files WHERE message_id = ?1 AND grant_id = ?2
+                 ORDER BY id DESC LIMIT 1",
             )?
             .query_row(params![message_rowid, grant_id], |r| r.get(0))
             .optional()?;
         Ok(path.map(PathBuf::from))
+    }
+
+    /// Stops tracking a file that no longer exists on disk.
+    pub fn forget_media_file(&mut self, path: &Path) -> Result<(), StoreError> {
+        let path = path.to_str().ok_or(StoreError::InvalidState)?;
+        self.conn
+            .prepare_cached("DELETE FROM media_files WHERE path = ?1")?
+            .execute([path])?;
+        Ok(())
     }
 
     /// Every tracked media file, to find orphans after a crash.

@@ -25,6 +25,8 @@ struct Inner {
     next_id: AtomicUsize,
     logouts: AtomicUsize,
     panic_next: AtomicBool,
+    fail_download: AtomicBool,
+    downloads: AtomicUsize,
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +107,15 @@ impl FakeSession {
         }
     }
 
+    /// Makes the next download write partial bytes and then fail.
+    pub fn fail_next_download(&self) {
+        self.inner.fail_download.store(true, Ordering::SeqCst);
+    }
+
+    pub fn downloads(&self) -> usize {
+        self.inner.downloads.load(Ordering::SeqCst)
+    }
+
     /// How many times `run` has started.
     pub fn runs(&self) -> usize {
         self.inner.runs.load(Ordering::SeqCst)
@@ -158,8 +169,12 @@ impl WhatsAppSession for FakeSession {
     }
 
     async fn download_media(&self, _media: &MediaMeta, dest: &Path) -> Result<u64, SessionError> {
+        self.inner.downloads.fetch_add(1, Ordering::SeqCst);
         let bytes = self.inner.media.lock().expect("media lock").clone();
         std::fs::write(dest, &bytes).map_err(|e| SessionError::Failed(e.kind().to_string()))?;
+        if self.inner.fail_download.swap(false, Ordering::SeqCst) {
+            return Err(SessionError::Failed("partial download".to_owned()));
+        }
         Ok(bytes.len() as u64)
     }
 

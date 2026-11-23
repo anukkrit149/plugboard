@@ -6,9 +6,10 @@ use crate::{
     Clock, DaemonError, EventBus, EventRouter, IngestSinkFactory, Notifier, OwnerAuth, SendGate,
     Supervisor, spawn_sweeper,
 };
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
@@ -90,6 +91,21 @@ impl DaemonServer {
         ));
         // Before any client can connect, so nothing races the recovery.
         gate.recover().await?;
+        // Only when the tracked list is known, so a read error can't delete files.
+        match store.call(|s| s.all_media_paths()).await {
+            Ok(tracked) => {
+                let tracked: HashSet<PathBuf> = tracked.into_iter().collect();
+                let root = paths.media_root.clone();
+                let cleaned = tokio::task::spawn_blocking(move || {
+                    crate::media::remove_untracked(&root, &tracked);
+                })
+                .await;
+                if cleaned.is_err() {
+                    tracing::warn!("media cleanup did not finish");
+                }
+            }
+            Err(_) => tracing::warn!("could not read tracked media"),
+        }
         let sweeper = spawn_sweeper(store.clone(), Arc::clone(&clock));
         supervisor.start_all().await?;
         if paths.socket.exists() {
