@@ -402,6 +402,23 @@ impl Service {
                     .map_err(store_error)?;
                 Ok(json!({ "count": count, "latest_seq": latest }))
             }
+            BridgeRequest::WatchSubscription {
+                subscription,
+                after_seq,
+                timeout_seconds,
+            } => {
+                let timeout = Duration::from_secs(timeout_seconds.unwrap_or(DEFAULT_WAIT_SECS));
+                let (count, Seq(latest), account) = self
+                    .router
+                    .watch(&g, &subscription, after_seq, timeout)
+                    .await
+                    .map_err(daemon_error)?;
+                Ok(json!({
+                    "count": count,
+                    "latest_seq": latest,
+                    "account": account.as_ref().map(AccountLabel::as_str),
+                }))
+            }
             BridgeRequest::SendMessage {
                 account,
                 chat,

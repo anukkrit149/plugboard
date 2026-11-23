@@ -131,6 +131,12 @@ pub enum BridgeRequest {
     PeekSubscription {
         subscription: String,
     },
+    /// Blocks until events newer than `after_seq` match. Takes no lease.
+    WatchSubscription {
+        subscription: String,
+        after_seq: Seq,
+        timeout_seconds: Option<u64>,
+    },
     SendMessage {
         account: AccountLabel,
         chat: ChatRef,

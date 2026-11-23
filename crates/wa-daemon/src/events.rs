@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use wa_domain::{Grant, Seq};
+use wa_domain::{AccountLabel, Grant, Seq};
 use wa_store::{EventBatch, StoreHandle};
 
 const MAX_WAIT: Duration = Duration::from_secs(50);
@@ -91,6 +91,34 @@ impl EventRouter {
             match tokio::time::timeout_at(deadline, changes.changed()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => return Ok(batch),
+            }
+        }
+    }
+
+    /// Waits for matching events newer than `after`, without taking the lease
+    /// or moving the cursor.
+    pub async fn watch(
+        &self,
+        g: &Grant,
+        name: &str,
+        after: Seq,
+        timeout: Duration,
+    ) -> Result<(u32, Seq, Option<AccountLabel>), DaemonError> {
+        let deadline = Instant::now() + timeout.min(MAX_WAIT);
+        let mut changes = self.bus.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let (grant, subscription) = (g.clone(), name.to_owned());
+            let found = self
+                .store
+                .call(move |s| s.peek_detail(&grant, &subscription))
+                .await?;
+            if found.0 > 0 && found.1.0 > after.0 {
+                return Ok(found);
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Ok(found),
             }
         }
     }

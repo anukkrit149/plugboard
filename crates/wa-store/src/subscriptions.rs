@@ -338,9 +338,23 @@ impl Store {
 
     /// Pending matching events and the newest one's seq, without leasing.
     pub fn peek_new(&self, g: &Grant, name: &str) -> Result<(u32, Seq), StoreError> {
+        let (count, latest, _) = self.peek_detail(g, name)?;
+        Ok((count, latest))
+    }
+
+    /// Like `peek_new`, plus the account of the newest pending event.
+    pub fn peek_detail(
+        &self,
+        g: &Grant,
+        name: &str,
+    ) -> Result<(u32, Seq, Option<AccountLabel>), StoreError> {
         let row = load(&self.conn, g, name)?;
         let found = scan(&self.conn, g, &row.filter, row.acked, COUNT_SCAN_LIMIT)?;
-        let latest = found.matched.last().map_or(row.acked, |event| event.seq);
-        Ok((found.matched.len() as u32, Seq(latest)))
+        let newest = found.matched.last();
+        Ok((
+            found.matched.len() as u32,
+            Seq(newest.map_or(row.acked, |event| event.seq)),
+            newest.map(|event| event.account.clone()),
+        ))
     }
 }

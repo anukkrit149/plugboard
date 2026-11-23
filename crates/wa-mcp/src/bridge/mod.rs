@@ -1,6 +1,9 @@
 //! A thin stdio MCP server. All state and policy live in the daemon.
 
+mod channel;
 mod tools;
+
+pub use channel::{doorbell, serve_channel_on, serve_channel_stdio};
 
 use rmcp::transport::IntoTransport;
 use rmcp::{RoleServer, ServiceExt};
