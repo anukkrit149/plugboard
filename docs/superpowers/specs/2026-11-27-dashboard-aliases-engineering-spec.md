@@ -157,9 +157,9 @@ All new requests are additive. The IPC version is bumped, because the design ref
 | `GET /?token=…` | Swaps the one-time token for a session cookie and redirects to `/` |
 | `GET /` and static assets | The page |
 | `GET /api/daemon` | Whether the daemon answers on its socket, so the page can show the fix when it doesn't |
-| `GET /api/accounts` | Account cards: label, description, masked phone, state, last connected, counts |
-| `GET /api/accounts/{label}/phone` | The full number, for the reveal click |
-| `GET /api/events` | Server-sent events relayed from the daemon's Watch stream |
+| `GET /api/accounts` | Account cards: label, description, masked phone, state, last connected, counts, undecryptable count, and the fix for a problem state. `503` when the daemon isn't running |
+| `GET /api/accounts/{label}/phone` | The full number, for the reveal click. `404` for an unknown label or no linked number |
+| `GET /api/events` | Server-sent `account` events relayed from the daemon's Watch stream, rebuilt from known fields. The page reloads the cards on each one. Streams end when the dashboard stops |
 | `POST /api/accounts` | Add an account and start linking, by QR or pairing code |
 | `GET /api/accounts/{label}/pairing` | Server-sent events with QR codes as SVG, pairing codes, and the linked result |
 | `PATCH /api/accounts/{label}` | Set the description, or rename (Touch ID prompt on the Mac) |

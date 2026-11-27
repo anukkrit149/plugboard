@@ -10,10 +10,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use wa_daemon::{DaemonDeps, DaemonServer, FakeOwnerAuth, RecordingNotifier, SystemClock};
-use wa_mcp::cli::{RecordingRunner, open_browser};
+use wa_domain::{
+    AccountDescription, AccountLabel, AccountStatus, IncomingMessage, MessageKind, Origin,
+    SessionInput,
+};
+use wa_mcp::cli::{RecordingRunner, mask_phone, open_browser};
 use wa_mcp::dashboard::{Dashboard, SECURITY_HEADERS};
 use wa_session::FakeSessionFactory;
-use wa_store::Paths;
+use wa_store::{Paths, Store};
 
 struct Reply {
     status: u16,
@@ -87,6 +91,7 @@ async fn exchange(
 
 struct Rig {
     _dir: tempfile::TempDir,
+    factory: Arc<FakeSessionFactory>,
     addr: SocketAddr,
     token: String,
     stop: Option<oneshot::Sender<()>>,
@@ -103,21 +108,52 @@ impl Drop for Rig {
 
 impl Rig {
     async fn start() -> Self {
+        Self::seeded(|_| {}).await
+    }
+
+    /// Starts the daemon after `seed` has filled the store.
+    async fn seeded(seed: impl FnOnce(&mut Store)) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("wa")
             .tempdir_in("/tmp")
             .unwrap();
         let paths = Paths::under(dir.path().join("h"));
         paths.ensure().unwrap();
+        let mut store = Store::open(&paths.app_db).unwrap();
+        seed(&mut store);
+        drop(store);
+        let factory = Arc::new(FakeSessionFactory::default());
+        // The fake reports this as its own number once it connects.
+        factory
+            .session(&label("work"))
+            .set_own_jid(Some(&format!("{NUMBER}@s.whatsapp.net")));
         let deps = DaemonDeps {
             paths: paths.clone(),
-            factory: Arc::new(FakeSessionFactory::default()),
+            factory: factory.clone(),
             auth: Arc::new(FakeOwnerAuth::allow()),
             notifier: Arc::new(RecordingNotifier::default()),
             clock: Arc::new(SystemClock),
         };
         let daemon = tokio::spawn(DaemonServer::bind(deps).await.unwrap().serve());
-        Self::with_socket(dir, paths.socket, daemon).await
+        let mut rig = Self::with_socket(dir, paths.socket, daemon).await;
+        rig.factory = factory;
+        rig
+    }
+
+    /// One connected account, `work`, with a linked number and a description.
+    async fn with_work() -> Self {
+        let rig = Self::seeded(|store| {
+            add(store, "work", Some(NUMBER), AccountStatus::Connected);
+            store
+                .set_account_description(
+                    &label("work"),
+                    Some(&AccountDescription::parse("Inbound sales leads").unwrap()),
+                )
+                .unwrap();
+        })
+        .await;
+        rig.factory.session(&label("work")).wait_attached().await;
+        rig
     }
 
     async fn with_socket(
@@ -138,6 +174,7 @@ impl Rig {
         }));
         Self {
             _dir: dir,
+            factory: Arc::new(FakeSessionFactory::default()),
             addr,
             token,
             stop: Some(stop),
@@ -196,6 +233,107 @@ impl Rig {
     }
 }
 
+const NUMBER: &str = "447700900123";
+const SECRET_TEXT: &str = "secret-message-text";
+const SECRET_NAME: &str = "<script>alert('secret-chat-name')</script>";
+
+fn label(name: &str) -> AccountLabel {
+    AccountLabel::parse(name).unwrap()
+}
+
+fn add(store: &mut Store, name: &str, phone: Option<&str>, status: AccountStatus) {
+    store.add_account(&label(name), phone).unwrap();
+    store.set_account_status(&label(name), &status, 1).unwrap();
+}
+
+/// A text message from a contact whose name is markup.
+fn hostile_message(id: &str) -> SessionInput {
+    SessionInput::Message(IncomingMessage {
+        account: label("work"),
+        chat: "15551234567@s.whatsapp.net".to_owned(),
+        chat_alt: None,
+        sender: "15551234567@s.whatsapp.net".to_owned(),
+        sender_alt: None,
+        id: id.to_owned(),
+        ts_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .try_into()
+            .unwrap(),
+        from_me: false,
+        is_group: false,
+        display_name: Some(SECRET_NAME.to_owned()),
+        kind: MessageKind::Text,
+        text: Some(SECRET_TEXT.to_owned()),
+        quoted_id: None,
+        media: None,
+        origin: Origin::Live,
+        ephemeral_secs: None,
+    })
+}
+
+fn json(reply: &Reply) -> Value {
+    serde_json::from_str(&reply.body).unwrap_or_else(|_| panic!("not JSON: {}", reply.body))
+}
+
+/// An open `/api/events` stream, read as raw bytes. The body is chunked, so
+/// reads look for text rather than parse frames.
+struct Events {
+    stream: TcpStream,
+    seen: String,
+}
+
+impl Events {
+    async fn open(rig: &Rig, cookie: &str) -> Self {
+        let mut stream = TcpStream::connect(rig.addr).await.unwrap();
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n",
+            rig.host()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut events = Self {
+            stream,
+            seen: String::new(),
+        };
+        assert!(events.until("\r\n\r\n", Duration::from_secs(2)).await);
+        let head = events.seen.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("content-type: text/event-stream"), "{head}");
+        // Give the daemon a moment to take its baseline counts, as the
+        // daemon's own Watch tests do.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        events
+    }
+
+    /// Reads until `needle` has arrived. False if it doesn't within `window`
+    /// or the stream ends first.
+    async fn until(&mut self, needle: &str, window: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + window;
+        let mut buf = [0u8; 1024];
+        while !self.seen.contains(needle) {
+            match tokio::time::timeout_at(deadline, self.stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => self.seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// True once the server has closed the stream.
+    async fn ends_within(&mut self, window: Duration) -> bool {
+        let mut buf = [0u8; 1024];
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            match tokio::time::timeout_at(deadline, self.stream.read(&mut buf)).await {
+                Ok(Ok(0) | Err(_)) => return true,
+                Ok(Ok(n)) => self.seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_token_signs_in_once_and_leaves_the_url() {
     let rig = Rig::start().await;
@@ -241,7 +379,16 @@ async fn requests_without_the_session_cookie_are_refused() {
     let cookie = rig.sign_in().await;
     let other_port = format!("wa_mcp_dashboard_1={}", cookie.split_once('=').unwrap().1);
     let made_up = format!("{}={}", rig.cookie_name(), "a".repeat(64));
-    for path in ["/", "/app.js", "/app.css", "/api/daemon", "/missing"] {
+    for path in [
+        "/",
+        "/app.js",
+        "/app.css",
+        "/api/daemon",
+        "/api/accounts",
+        "/api/accounts/work/phone",
+        "/api/events",
+        "/missing",
+    ] {
         for bad in ["", "other=1", other_port.as_str(), made_up.as_str()] {
             assert_eq!(rig.get(path, bad).await.status, 403, "{path} with {bad:?}");
         }
@@ -249,7 +396,7 @@ async fn requests_without_the_session_cookie_are_refused() {
     // Positive control: the same requests with the session cookie, alongside
     // another local app's cookies as a browser would send them.
     let mixed = format!("theme=dark; {cookie}; other=1");
-    for path in ["/", "/app.js", "/app.css", "/api/daemon"] {
+    for path in ["/", "/app.js", "/app.css", "/api/daemon", "/api/accounts"] {
         assert_eq!(rig.get(path, &mixed).await.status, 200, "{path}");
     }
     assert_eq!(rig.get("/missing", &cookie).await.status, 404);
@@ -347,22 +494,31 @@ async fn writes_must_carry_the_page_origin() {
         let reply = rig
             .send(
                 method,
-                "/api/accounts",
+                "/api/missing",
                 &[("Host", &host), ("Cookie", &cookie)],
             )
             .await;
         assert_eq!(reply.status, 403, "{method} without Origin");
         // Positive control: with the page's origin the request reaches
-        // routing, which has no such route yet.
+        // routing, which has no such route.
         let reply = rig
             .send(
                 method,
-                "/api/accounts",
+                "/api/missing",
                 &[("Host", &host), ("Cookie", &cookie), ("Origin", &own)],
             )
             .await;
         assert_eq!(reply.status, 404, "{method} with Origin");
     }
+    // A real route is guarded the same way.
+    let reply = rig
+        .send(
+            "POST",
+            "/api/accounts",
+            &[("Host", &host), ("Cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 403, "POST to a real route without Origin");
 }
 
 #[tokio::test]
@@ -530,4 +686,233 @@ fn no_open_starts_no_browser() {
             "http://127.0.0.1:1/?token=t".to_owned()
         ]]
     );
+}
+
+#[tokio::test]
+async fn cards_show_a_masked_number_and_reveal_shows_the_full_one() {
+    let rig = Rig::seeded(|store| {
+        add(store, "work", Some(NUMBER), AccountStatus::Connected);
+        add(store, "spare", None, AccountStatus::Unlinked);
+        store
+            .set_account_description(
+                &label("work"),
+                Some(&AccountDescription::parse("Inbound sales leads").unwrap()),
+            )
+            .unwrap();
+    })
+    .await;
+    rig.factory.session(&label("work")).wait_attached().await;
+    let cookie = rig.sign_in().await;
+
+    let reply = rig.get("/api/accounts", &cookie).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-type"), Some("application/json"));
+    assert!(!reply.body.contains(NUMBER), "{}", reply.body);
+    assert!(!reply.body.contains("7700900"), "{}", reply.body);
+    let body = json(&reply);
+    let accounts = body["accounts"].as_array().unwrap();
+    let work = accounts.iter().find(|a| a["label"] == "work").unwrap();
+    assert_eq!(work["phone"], mask_phone(NUMBER));
+    assert_eq!(work["description"], "Inbound sales leads");
+    assert_eq!(work["state"], "connected");
+    // Set again when the fake session connects.
+    assert!(work["last_connected_ms"].as_i64().unwrap() > 1);
+    assert_eq!(work["undecryptable"], 0);
+    assert_eq!(work["counts"]["messages"], 0);
+    assert_eq!(work["attention"], Value::Null);
+    let spare = accounts.iter().find(|a| a["label"] == "spare").unwrap();
+    assert_eq!(spare["phone"], Value::Null);
+    assert_eq!(spare["description"], Value::Null);
+    assert_eq!(spare["attention"]["tone"], "info");
+    assert_eq!(spare["attention"]["command"], "wa-mcp login spare");
+
+    let reveal = rig.get("/api/accounts/work/phone", &cookie).await;
+    assert_eq!(reveal.status, 200);
+    assert_eq!(json(&reveal)["phone"], format!("+{NUMBER}"));
+
+    for missing in [
+        "/api/accounts/spare/phone",
+        "/api/accounts/nobody/phone",
+        "/api/accounts/Not%20A%20Label/phone",
+    ] {
+        let reply = rig.get(missing, &cookie).await;
+        assert_eq!(reply.status, 404, "{missing}");
+        assert!(!reply.body.contains(NUMBER));
+    }
+}
+
+#[tokio::test]
+async fn troubled_accounts_say_what_to_do() {
+    let until = 4_102_444_800_000; // 2100-01-01
+    let rig = Rig::seeded(|store| {
+        add(store, "gone", None, AccountStatus::LoggedOut);
+        add(
+            store,
+            "banned",
+            None,
+            AccountStatus::TempBanned { until_ms: until },
+        );
+        add(store, "old", None, AccountStatus::Outdated);
+        add(store, "moved", None, AccountStatus::Replaced);
+    })
+    .await;
+    let cookie = rig.sign_in().await;
+    let body = json(&rig.get("/api/accounts", &cookie).await);
+    let account = |name: &str| {
+        body["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["label"] == name)
+            .unwrap()
+            .clone()
+    };
+    for (name, state, command) in [
+        ("gone", "logged_out", Some("wa-mcp login gone")),
+        ("banned", "temp_banned", None),
+        ("old", "outdated", Some("wa-mcp reconnect old")),
+        ("moved", "replaced", Some("wa-mcp reconnect moved")),
+    ] {
+        let card = account(name);
+        assert_eq!(card["state"], state, "{name}");
+        assert_eq!(card["attention"]["tone"], "problem", "{name}");
+        assert!(card["attention"]["message"].as_str().unwrap().len() > 10);
+        assert_eq!(card["attention"]["command"].as_str(), command, "{name}");
+    }
+    assert_eq!(account("banned")["until_ms"], until);
+}
+
+#[tokio::test]
+async fn a_new_message_reaches_the_page_within_two_seconds() {
+    let rig = Rig::with_work().await;
+    let cookie = rig.sign_in().await;
+    let mut events = Events::open(&rig, &cookie).await;
+
+    rig.factory
+        .session(&label("work"))
+        .deliver(vec![hostile_message("m1")])
+        .await
+        .unwrap();
+    assert!(
+        events
+            .until(r#""kind":"counts""#, Duration::from_secs(2))
+            .await,
+        "no counts event within 2 s: {}",
+        events.seen
+    );
+    assert!(events.seen.contains("event: account"), "{}", events.seen);
+    assert!(
+        events.seen.contains(r#""account":"work""#),
+        "{}",
+        events.seen
+    );
+    assert!(events.seen.contains(r#""messages":1"#), "{}", events.seen);
+}
+
+#[tokio::test]
+async fn no_reply_or_event_carries_message_text_or_chat_names() {
+    let rig = Rig::with_work().await;
+    let cookie = rig.sign_in().await;
+    let mut events = Events::open(&rig, &cookie).await;
+    rig.factory
+        .session(&label("work"))
+        .deliver(vec![hostile_message("m1")])
+        .await
+        .unwrap();
+    // Positive control: the message was stored and announced.
+    assert!(
+        events
+            .until(r#""kind":"counts""#, Duration::from_secs(2))
+            .await
+    );
+    let accounts = rig.get("/api/accounts", &cookie).await;
+    assert_eq!(json(&accounts)["accounts"][0]["counts"]["messages"], 1);
+
+    let mut bodies = vec![("events", events.seen.clone()), ("accounts", accounts.body)];
+    for path in [
+        "/",
+        "/app.js",
+        "/app.css",
+        "/api/daemon",
+        "/api/accounts/work/phone",
+    ] {
+        bodies.push((path, rig.get(path, &cookie).await.body));
+    }
+    for (path, body) in bodies {
+        assert!(!body.contains(SECRET_TEXT), "{path}: {body}");
+        assert!(!body.contains("secret-chat-name"), "{path}: {body}");
+        assert!(!body.contains("alert("), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn account_routes_say_when_the_daemon_is_not_running() {
+    let dir = tempfile::Builder::new()
+        .prefix("wa")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let missing = dir.path().join("no-daemon.sock");
+    let idle = tokio::spawn(async {});
+    let rig = Rig::with_socket(dir, missing, idle).await;
+    let cookie = rig.sign_in().await;
+    for path in ["/api/accounts", "/api/accounts/work/phone", "/api/events"] {
+        let reply = rig.get(path, &cookie).await;
+        assert_eq!(reply.status, 503, "{path}");
+        assert!(json(&reply)["error"].as_str().unwrap().contains("daemon"));
+    }
+}
+
+#[tokio::test]
+async fn open_event_streams_end_when_the_dashboard_stops() {
+    let mut rig = Rig::with_work().await;
+    let cookie = rig.sign_in().await;
+    let mut events = Events::open(&rig, &cookie).await;
+    rig.stop().await;
+    assert!(
+        events.ends_within(Duration::from_secs(2)).await,
+        "{}",
+        events.seen
+    );
+}
+
+/// For looking at the page by hand: serves a dashboard over a fake daemon,
+/// prints the sign-in link, and delivers a message every 5 seconds.
+/// `cargo test -p wa-mcp --test dashboard manual_preview -- --ignored --nocapture`
+/// Set `WA_PREVIEW_EMPTY=1` to see the page with no accounts.
+#[tokio::test]
+#[ignore = "runs for 10 minutes for a manual browser check"]
+async fn manual_preview() {
+    if std::env::var_os("WA_PREVIEW_EMPTY").is_some() {
+        let rig = Rig::start().await;
+        println!("http://{}/?token={}", rig.host(), rig.token);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        return;
+    }
+    let rig = Rig::seeded(|store| {
+        add(store, "work", Some(NUMBER), AccountStatus::Connected);
+        store
+            .set_account_description(
+                &label("work"),
+                Some(&AccountDescription::parse("Inbound sales leads").unwrap()),
+            )
+            .unwrap();
+        add(
+            store,
+            "support",
+            Some("15550001111"),
+            AccountStatus::Replaced,
+        );
+        add(store, "spare", None, AccountStatus::Unlinked);
+    })
+    .await;
+    rig.factory.session(&label("work")).wait_attached().await;
+    println!("http://{}/?token={}", rig.host(), rig.token);
+    for n in 0..120 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        rig.factory
+            .session(&label("work"))
+            .deliver(vec![hostile_message(&format!("m{n}"))])
+            .await
+            .unwrap();
+    }
 }

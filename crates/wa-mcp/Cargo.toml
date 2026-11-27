@@ -23,6 +23,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 libc = "0.2"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
+tokio-stream = { version = "0.1.19", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

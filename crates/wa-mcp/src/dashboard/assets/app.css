@@ -56,3 +56,122 @@ main { max-width: 960px; margin: 0 auto; padding: 16px; }
 .notice.down { border-color: var(--warn); color: var(--warn); }
 
 code { font-family: ui-monospace, Menlo, monospace; font-size: 0.92em; }
+
+.muted { color: var(--muted); }
+
+#accounts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.card {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.card.problem { border-color: var(--warn); }
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card h2 {
+  margin: 0;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.badge.connected { border-color: var(--ok); color: var(--ok); }
+
+.badge.logged_out,
+.badge.temp_banned,
+.badge.outdated,
+.badge.replaced { border-color: var(--warn); color: var(--warn); }
+
+.description {
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.phone {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.number {
+  font-family: ui-monospace, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.fix {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.fix.problem { color: var(--warn); }
+
+.facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  margin: 12px 0 0;
+  font-size: 14px;
+}
+
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ok);
+  text-decoration: underline;
+}
+
+button.primary {
+  padding: 8px 16px;
+  border: 1px solid var(--ok);
+  border-radius: 6px;
+  background: var(--ok);
+  color: var(--surface);
+}
+
+button:focus-visible { outline: 2px solid var(--ok); outline-offset: 2px; }
+
+.empty {
+  grid-column: 1 / -1;
+  padding: 24px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  text-align: center;
+}
+
+.empty h2 { margin: 0 0 4px; font-size: 16px; }
+.steps { overflow-wrap: anywhere; }

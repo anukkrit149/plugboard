@@ -94,7 +94,7 @@ Send modes (`off`, `approve`, `allowlist`), Touch ID approval, rate limits, outb
 - [x] A send to an allowlisted chat goes out immediately within rate limits
 - [x] A send whose outcome is unknown is never retried automatically
 
-#### P0-4 Local dashboard — **Partial** (security shell done)
+#### P0-4 Local dashboard — **Done** (real-account check pending; linking is P0-5, editing is P0-7 and P0-8)
 
 A local web page, opened with `wa-mcp dashboard`, showing every account and its traffic.
 
@@ -107,12 +107,12 @@ The design forbids a TCP listener because websites can attack localhost. The das
 
 Acceptance criteria:
 
-- [ ] Given no accounts, the page shows an empty state with an "Add number" button
-- [ ] Each account card shows label, description, linked phone number (masked, for example `+91 98••• ••210`, with reveal on click), state, last connected time, chat count, messages today, total messages, and undecryptable count
-- [ ] Given a new message arrives, the counts update within 2 seconds without a page reload (server-sent events from the daemon)
-- [ ] The page renders no message text. It shows counts and chat names only, so a hostile message can't inject script or content into the owner's browser
-- [ ] A request with a missing token, a wrong `Host`, or a foreign `Origin` gets `403`
-- [ ] Closing the command stops the listener, and `lsof` shows no listening port afterward
+- [x] Given no accounts, the page shows an empty state with an "Add number" button (until P0-5 lands, it shows the terminal commands)
+- [x] Each account card shows label, description, linked phone number (masked, for example `+91 98••• ••210`, with reveal on click), state, last connected time, chat count, messages today, total messages, and undecryptable count
+- [x] Given a new message arrives, the counts update within 2 seconds without a page reload (server-sent events from the daemon)
+- [x] The page renders no message text. It shows counts and chat names only, so a hostile message can't inject script or content into the owner's browser
+- [x] A request with a missing token, a wrong `Host`, or a foreign `Origin` gets `403`
+- [x] Closing the command stops the listener, and `lsof` shows no listening port afterward (tested as a refused connection; open event streams end too)
 
 #### P0-5 Link from the dashboard — **Not started**
 
@@ -240,17 +240,17 @@ The daemon is coupled to macOS in three places: Touch ID (`owner_auth.rs`), noti
 | MCP tools for agents (P0-2) | **Done** | 14 tools |
 | Send controls and approval (P0-3) | **Done** | Touch ID, rate limits, audit |
 | Storage, search, sender deletion | **Done** | Covered by the design, not repeated here |
-| Tests | **Done** | 422 passing on 2026-11-27 |
+| Tests | **Done** | 428 passing on 2026-11-27 |
 | Real-account acceptance (P0-10) | **Partial** | 1 number passed. 4 accounts, 72-hour soak, and media remain |
 | Phone number and counts (P0-6) | **Done** | In `wa-mcp status` and the Watch stream. Real-account check pending |
 | Account names and descriptions (P0-7) | **Partial** | Descriptions done from the CLI. Rename not started |
-| Dashboard (P0-4, P0-5) | **Partial** | `wa-mcp dashboard` serves a locked-down local page. No account cards or linking yet |
+| Dashboard (P0-4, P0-5) | **Partial** | Account cards with masked numbers, reveal, fixes for problem states, and live counts. Linking from the page not started |
 | Chat aliases (P0-8) | **Not started** | |
 | Open-source readiness (P0-9) | **Not started** | No README, license, CI, or packaging |
 | Full message contents (P1-1) | **Partial** | Text and media done. Location, contacts, reactions, polls not |
 | Linux (P1-6) | **Not started** | |
 
-**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 4 of 10 P0 requirements are done, 4 are partial, and 2 haven't started. The remaining P0 work is mostly product surface: account rename, the dashboard, aliases, and release packaging.
+**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 5 of 10 P0 requirements are done, 3 are partial, and 2 haven't started. The remaining P0 work is mostly product surface: account rename, linking and editing on the dashboard, aliases, and release packaging.
 
 ## 8. Success metrics
 

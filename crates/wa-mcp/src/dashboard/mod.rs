@@ -31,11 +31,13 @@ use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use wa_ipc::{IpcClient, Role};
+
+mod api;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_JS: &str = include_str!("assets/app.js");
@@ -81,7 +83,9 @@ struct Shared {
     cookie: String,
     token: Mutex<Option<String>>,
     sessions: Mutex<HashSet<String>>,
-    stopped: AtomicBool,
+    /// Becomes `true` when the dashboard stops. New requests are refused and
+    /// open event streams end.
+    halt: watch::Sender<bool>,
 }
 
 /// A bound dashboard, not yet serving.
@@ -106,7 +110,7 @@ impl Dashboard {
             cookie: format!("wa_mcp_dashboard_{port}"),
             token: Mutex::new(Some(token.clone())),
             sessions: Mutex::new(HashSet::new()),
-            stopped: AtomicBool::new(false),
+            halt: watch::Sender::new(false),
         });
         Ok(Self {
             listener,
@@ -131,18 +135,18 @@ impl Dashboard {
         format!("http://{}/?token={}", self.addr, self.token)
     }
 
-    /// Serves until `shutdown` completes. The port closes at once; requests
-    /// already running get a moment to finish, and any later request on a
-    /// kept-alive connection is refused.
+    /// Serves until `shutdown` completes. The port closes at once, open event
+    /// streams end, requests already running get a moment to finish, and any
+    /// later request on a kept-alive connection is refused.
     pub async fn serve(
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         let shared = self.shared.clone();
-        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let mut halted = shared.halt.subscribe();
         let server = axum::serve(self.listener, router(self.shared))
             .with_graceful_shutdown(async move {
-                let _ = stop_rx.wait_for(|stopped| *stopped).await;
+                let _ = halted.wait_for(|halted| *halted).await;
             })
             .into_future();
         let mut server = std::pin::pin!(server);
@@ -150,8 +154,7 @@ impl Dashboard {
             result = &mut server => return result,
             () = shutdown => {}
         }
-        shared.stopped.store(true, Ordering::SeqCst);
-        let _ = stop_tx.send(true);
+        shared.halt.send_replace(true);
         let _ = tokio::time::timeout(DRAIN, server).await;
         Ok(())
     }
@@ -163,6 +166,9 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/app.js", get(app_js))
         .route("/app.css", get(app_css))
         .route("/api/daemon", get(daemon))
+        .route("/api/accounts", get(api::accounts))
+        .route("/api/accounts/{label}/phone", get(api::phone))
+        .route("/api/events", get(api::events))
         .fallback(not_found)
         .with_state(shared.clone())
         // Added last, so it wraps every route, the fallback, and 405s.
@@ -279,7 +285,7 @@ async fn gate(State(shared): State<Arc<Shared>>, request: Request, next: Next) -
 }
 
 async fn check(shared: &Shared, request: Request, next: Next) -> Response {
-    if shared.stopped.load(Ordering::SeqCst) {
+    if *shared.halt.borrow() {
         return forbidden();
     }
     let headers = request.headers();
