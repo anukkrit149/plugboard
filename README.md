@@ -2,6 +2,8 @@
 
 **Plug your WhatsApp into your coding agent, with you as the operator.**
 
+**Status: preview (v0.1.0).** Tested end to end on one real number. Version 1.0 waits on a run with four numbers linked together and a 72-hour soak.
+
 Plugboard (the command is `plugboard`) links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself.
 
 > [!WARNING]
@@ -48,8 +50,22 @@ plugboard connect --accounts spare
 
 Installing is two steps:
 
-1. `cargo install --locked --path crates/wa-mcp` builds the `plugboard` binary into `~/.cargo/bin`.
-2. `plugboard install` copies the binary to `~/.local/bin/plugboard`, writes the launchd agent `~/Library/LaunchAgents/local.plugboard.daemon.plist`, and starts the daemon. It grants nothing and registers no MCP server. Running it again is safe.
+1. Get the `plugboard` binary, either by building it with `cargo install` or by downloading a release.
+2. `plugboard install` copies the binary to `~/.local/bin/plugboard`, writes the launchd agent `~/Library/LaunchAgents/local.plugboard.daemon.plist`, and starts the daemon. It grants nothing and registers no MCP server. Running it again is safe. The first time, it also prints the known limits.
+
+**Build with cargo:** `cargo install --locked --path crates/wa-mcp` builds the binary into `~/.cargo/bin`.
+
+**Download a release:** each release has a tarball for Apple Silicon (`aarch64-apple-darwin`) and one for Intel Macs (`x86_64-apple-darwin`), plus a `SHA256SUMS` file. For example, on Apple Silicon:
+
+```bash
+curl -LO https://github.com/<owner>/<repo>/releases/download/v0.1.0/plugboard-0.1.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/<owner>/<repo>/releases/download/v0.1.0/SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+tar -xzf plugboard-0.1.0-aarch64-apple-darwin.tar.gz
+./plugboard-0.1.0-aarch64-apple-darwin/plugboard install
+```
+
+Then make sure `~/.local/bin` is on your `PATH`, so `plugboard` works in any folder. The binaries are not signed or notarized. Downloading with `curl` as above avoids the macOS quarantine flag; if you download in a browser, macOS will refuse to open it until you run `xattr -d com.apple.quarantine` on the extracted `plugboard`.
 
 Projects you connect run `~/.local/bin/plugboard`, so **after upgrading, run `plugboard install` again**. It replaces that copy and restarts the daemon.
 
