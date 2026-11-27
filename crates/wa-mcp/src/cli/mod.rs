@@ -6,6 +6,7 @@ mod dashboard;
 mod doctor;
 mod install;
 mod logging;
+mod migrate;
 mod outbox;
 mod status;
 
@@ -13,10 +14,11 @@ pub use connect::{ConnectArgs, channel_command, connect_command, connect_warning
 pub use dashboard::open_browser;
 pub use doctor::{Check, DoctorFacts, doctor_report};
 pub use install::{
-    AGENT_LABEL, InstallEnv, RecordingRunner, RunOutput, Runner, SystemRunner, install, plist,
-    uninstall,
+    AGENT_LABEL, InstallEnv, LEGACY_AGENT_LABEL, RecordingRunner, RunOutput, Runner, SystemRunner,
+    install, install_with, plist, uninstall,
 };
 pub use logging::{file_subscriber, log_level};
+pub use migrate::claude_config_path;
 pub use outbox::{allowlist_removed_message, allowlist_warning, render_chats, render_outbox};
 pub use status::{mask_phone, render_status, render_status_at, sanitize};
 

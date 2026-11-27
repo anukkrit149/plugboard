@@ -533,3 +533,42 @@ fn merge_into_tombstone_returns_media_for_deletion() {
 
     assert_eq!(report.purged_media, [file]);
 }
+
+#[test]
+fn relocate_media_rewrites_only_paths_under_the_old_folder() {
+    let (dir, mut s) = setup();
+    s.ingest_batch(&[live("m1"), live("m2"), live("m3")], 1_000)
+        .unwrap();
+    let grant = s.create_grant("/p", &[work()], false).unwrap().0;
+    let old = Path::new("/Users/é/Library/Caches/wa-mcp");
+    let new = Path::new("/Users/é/Library/Caches/plugboard");
+    let files = [
+        (rowid(&dir, "m1"), old.join("grants/1/a.jpg")),
+        // Shares the prefix as text but is a different folder.
+        (
+            rowid(&dir, "m2"),
+            PathBuf::from("/Users/é/Library/Caches/wa-mcp2/b.jpg"),
+        ),
+        (rowid(&dir, "m3"), PathBuf::from("/elsewhere/c.jpg")),
+    ];
+    for (row, path) in &files {
+        s.record_media_file(*row, grant.id, path, 1).unwrap();
+    }
+    assert_eq!(s.relocate_media(old, new).unwrap(), 1);
+    let mut paths = s.all_media_paths().unwrap();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            PathBuf::from("/Users/é/Library/Caches/plugboard/grants/1/a.jpg"),
+            PathBuf::from("/Users/é/Library/Caches/wa-mcp2/b.jpg"),
+            PathBuf::from("/elsewhere/c.jpg"),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    // Running it again changes nothing.
+    assert_eq!(s.relocate_media(old, new).unwrap(), 0);
+}

@@ -1,17 +1,23 @@
 //! Installs the binary and launchd agent. It grants nothing and registers no
-//! MCP server, because access is given per project by `wa-mcp connect`.
+//! new MCP server, because access is given per project by `plugboard connect`.
+//! It does take over an install from before the rename, see `migrate`.
 
 use super::connect::{CHANNEL_SERVER, MAIN_SERVER};
+use super::migrate;
 use anyhow::{Context, bail};
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use wa_store::{Paths, Store};
 
-pub const AGENT_LABEL: &str = "local.wa-mcp.daemon";
+pub const AGENT_LABEL: &str = "local.plugboard.daemon";
+/// The launchd label of an install from before the rename.
+pub const LEGACY_AGENT_LABEL: &str = "local.wa-mcp.daemon";
+const BINARY_NAME: &str = "plugboard";
+const LEGACY_BINARY_NAME: &str = "wa-mcp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutput {
@@ -45,16 +51,37 @@ impl Runner for SystemRunner {
     }
 }
 
-/// Records commands and simulates whether the launchd agent is loaded.
+/// Records commands and simulates which launchd services are loaded.
 #[derive(Debug, Default)]
 pub struct RecordingRunner {
     calls: Mutex<Vec<Vec<String>>>,
-    loaded: AtomicBool,
+    loaded: Mutex<HashSet<String>>,
+    failing: Mutex<Vec<String>>,
 }
 
 impl RecordingRunner {
     pub fn calls(&self) -> Vec<Vec<String>> {
         self.calls.lock().expect("calls lock").clone()
+    }
+
+    /// Marks a service such as `gui/501/local.wa-mcp.daemon` as loaded.
+    pub fn set_loaded(&self, service: &str) {
+        self.loaded
+            .lock()
+            .expect("loaded lock")
+            .insert(service.to_owned());
+    }
+
+    pub fn is_loaded(&self, service: &str) -> bool {
+        self.loaded.lock().expect("loaded lock").contains(service)
+    }
+
+    /// Makes every later call that has this argument report failure.
+    pub fn fail_calls_with(&self, arg: &str) {
+        self.failing
+            .lock()
+            .expect("failing lock")
+            .push(arg.to_owned());
     }
 }
 
@@ -62,13 +89,24 @@ impl Runner for RecordingRunner {
     fn run(&self, program: &str, args: &[String], _cwd: Option<&Path>) -> io::Result<RunOutput> {
         let mut call = vec![program.to_owned()];
         call.extend_from_slice(args);
+        let failing = self.failing.lock().expect("failing lock");
+        let mut success = !call.iter().any(|arg| failing.contains(arg));
+        drop(failing);
         self.calls.lock().expect("calls lock").push(call);
-        let mut success = true;
-        if program == "launchctl" {
-            match args.first().map(String::as_str) {
-                Some("print") => success = self.loaded.load(Ordering::SeqCst),
-                Some("bootstrap") => self.loaded.store(true, Ordering::SeqCst),
-                Some("bootout") => self.loaded.store(false, Ordering::SeqCst),
+        if program == "launchctl" && success {
+            let mut loaded = self.loaded.lock().expect("loaded lock");
+            match (args.first().map(String::as_str), args.get(1), args.get(2)) {
+                (Some("print"), Some(service), _) => success = loaded.contains(service),
+                (Some("bootstrap"), Some(domain), Some(plist)) => {
+                    let label = Path::new(plist)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    loaded.insert(format!("{domain}/{label}"));
+                }
+                (Some("bootout"), Some(service), _) => {
+                    loaded.remove(service);
+                }
                 _ => {}
             }
         }
@@ -100,22 +138,43 @@ impl InstallEnv {
     }
 
     pub fn binary(&self) -> PathBuf {
-        self.home.join(".local").join("bin").join("wa-mcp")
+        self.home.join(".local").join("bin").join(BINARY_NAME)
+    }
+
+    /// Where an install from before the rename put its binary.
+    pub fn legacy_binary(&self) -> PathBuf {
+        self.home
+            .join(".local")
+            .join("bin")
+            .join(LEGACY_BINARY_NAME)
     }
 
     pub fn plist_path(&self) -> PathBuf {
+        self.plist_for(AGENT_LABEL)
+    }
+
+    pub fn legacy_plist_path(&self) -> PathBuf {
+        self.plist_for(LEGACY_AGENT_LABEL)
+    }
+
+    fn plist_for(&self, label: &str) -> PathBuf {
         self.home
             .join("Library")
             .join("LaunchAgents")
-            .join(format!("{AGENT_LABEL}.plist"))
+            .join(format!("{label}.plist"))
     }
 
     fn domain(&self) -> String {
         format!("gui/{}", self.uid)
     }
 
+    /// The launchd target for a label, such as `gui/501/local.plugboard.daemon`.
+    pub fn service_for(&self, label: &str) -> String {
+        format!("{}/{label}", self.domain())
+    }
+
     fn service(&self) -> String {
-        format!("{}/{AGENT_LABEL}", self.domain())
+        self.service_for(AGENT_LABEL)
     }
 }
 
@@ -152,10 +211,14 @@ pub fn plist(env: &InstallEnv) -> String {
     )
 }
 
-fn is_loaded(runner: &dyn Runner, env: &InstallEnv) -> bool {
+pub(super) fn service_loaded(runner: &dyn Runner, service: &str) -> bool {
     runner
-        .run("launchctl", &["print".to_owned(), env.service()], None)
+        .run("launchctl", &["print".to_owned(), service.to_owned()], None)
         .is_ok_and(|output| output.success)
+}
+
+fn is_loaded(runner: &dyn Runner, env: &InstallEnv) -> bool {
+    service_loaded(runner, &env.service())
 }
 
 fn copy_binary(env: &InstallEnv) -> anyhow::Result<()> {
@@ -167,14 +230,27 @@ fn copy_binary(env: &InstallEnv) -> anyhow::Result<()> {
     }
     // Renamed into place so a running daemon keeps its old file intact.
     let temporary = target.with_extension("new");
-    std::fs::copy(&env.exe, &temporary).context("cannot copy the wa-mcp binary")?;
+    std::fs::copy(&env.exe, &temporary).context("cannot copy the plugboard binary")?;
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&temporary, &target).context("cannot install the wa-mcp binary")?;
+    std::fs::rename(&temporary, &target).context("cannot install the plugboard binary")?;
     Ok(())
 }
 
-/// Installs or updates. Safe to run repeatedly.
+/// Installs or updates, taking over an install from before the rename. Safe
+/// to run repeatedly.
 pub fn install(runner: &dyn Runner, env: &InstallEnv) -> anyhow::Result<Vec<String>> {
+    install_with(runner, env, &migrate::claude_config_path(&env.home))
+}
+
+/// `install`, reading Claude Code's settings from `claude_config`.
+pub fn install_with(
+    runner: &dyn Runner,
+    env: &InstallEnv,
+    claude_config: &Path,
+) -> anyhow::Result<Vec<String>> {
+    // The old daemon must be stopped and its data moved before `ensure`
+    // creates an empty layout in the new place.
+    let takeover = migrate::Takeover::begin(runner, env)?;
     copy_binary(env)?;
     env.paths.ensure()?;
     let plist_path = env.plist_path();
@@ -193,13 +269,9 @@ pub fn install(runner: &dyn Runner, env: &InstallEnv) -> anyhow::Result<Vec<Stri
     if !started.success {
         bail!("launchd could not start the daemon");
     }
-    Ok(vec![
-        format!("Installed {}", env.binary().display()),
-        "The daemon is running. No project has access yet.".to_owned(),
-        "Next: `wa-mcp account add <label>`, `wa-mcp login <label>`, then run \
-         `wa-mcp connect --accounts <label>` inside a project."
-            .to_owned(),
-    ])
+    let mut lines = vec![format!("Installed {}", env.binary().display())];
+    lines.extend(takeover.finish(runner, env, claude_config)?);
+    Ok(lines)
 }
 
 /// Removes the agent and known registrations. Data stays unless `purge` is set.
@@ -224,7 +296,7 @@ pub fn uninstall(
     }
     remove_if_present(&env.plist_path())?;
     remove_if_present(&env.binary())?;
-    let mut lines = vec!["Removed the wa-mcp daemon and project registrations.".to_owned()];
+    let mut lines = vec!["Removed the Plugboard daemon and project registrations.".to_owned()];
     if purge {
         let media = env.paths.media_root.parent().map(Path::to_path_buf);
         for dir in [
@@ -238,7 +310,7 @@ pub fn uninstall(
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => bail!("could not remove all wa-mcp data"),
+                Err(_) => bail!("could not remove all Plugboard data"),
             }
         }
         lines.push("Deleted all local messages, keys, and logs.".to_owned());
@@ -251,7 +323,7 @@ pub fn uninstall(
     Ok(lines)
 }
 
-fn remove_if_present(path: &Path) -> anyhow::Result<()> {
+pub(super) fn remove_if_present(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

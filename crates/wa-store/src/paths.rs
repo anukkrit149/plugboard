@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use wa_domain::AccountLabel;
 
 const HOME_VAR: &str = "WA_MCP_HOME";
+/// The folder name under Application Support, Caches and Logs.
+const APP_DIR: &str = "plugboard";
+/// The name used before the project became Plugboard.
+const LEGACY_APP_DIR: &str = "wa-mcp";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -57,20 +61,57 @@ impl Paths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| StoreError::Io("HOME is not set".to_owned()))?;
+        Ok(Self::for_home(&home))
+    }
+
+    /// The real macOS layout under `home`, with Time Machine exclusion.
+    pub fn for_home(home: &Path) -> Self {
         let library = home.join("Library");
         // Spotlight skips `.noindex` folders. A `.metadata_never_index` marker
         // inside the folder does not stop it on current macOS.
-        let root = library.join("Application Support").join("wa-mcp.noindex");
-        Ok(Self {
+        let root = library
+            .join("Application Support")
+            .join(format!("{APP_DIR}.noindex"));
+        Self {
             config: root.join("config.toml"),
             app_db: root.join("app.db"),
             socket: root.join("run").join("daemon.sock"),
             accounts: root.join("accounts"),
-            media_root: library.join("Caches").join("wa-mcp").join("grants"),
-            logs: library.join("Logs").join("wa-mcp"),
+            media_root: library.join("Caches").join(APP_DIR).join("grants"),
+            logs: library.join("Logs").join(APP_DIR),
             root,
             system_hooks: true,
-        })
+        }
+    }
+
+    /// The same layout without running `tmutil`, for tests.
+    pub fn without_system_hooks(mut self) -> Self {
+        self.system_hooks = false;
+        self
+    }
+
+    /// The data, cache and log folders of a wa-mcp install under `home`, each
+    /// as (old, new). Empty unless this is the default layout for `home`: an
+    /// override root never had the old name in it.
+    pub fn legacy_moves(&self, home: &Path) -> Vec<(PathBuf, PathBuf)> {
+        if self.root != Self::for_home(home).root {
+            return Vec::new();
+        }
+        let library = home.join("Library");
+        let mut moves = vec![(
+            library
+                .join("Application Support")
+                .join(format!("{LEGACY_APP_DIR}.noindex")),
+            self.root.clone(),
+        )];
+        if let Some(cache) = self.media_root.parent() {
+            moves.push((
+                library.join("Caches").join(LEGACY_APP_DIR),
+                cache.to_path_buf(),
+            ));
+        }
+        moves.push((library.join("Logs").join(LEGACY_APP_DIR), self.logs.clone()));
+        moves
     }
 
     /// Create every directory 0700 and tighten any that already exist, plus
@@ -157,14 +198,52 @@ mod tests {
             Paths::from_env_values(Some(OsStr::new("")), Some(OsStr::new("/Users/me"))).unwrap();
         assert_eq!(
             p.root,
-            Path::new("/Users/me/Library/Application Support/wa-mcp.noindex")
+            Path::new("/Users/me/Library/Application Support/plugboard.noindex")
         );
         assert_eq!(
             p.media_root,
-            Path::new("/Users/me/Library/Caches/wa-mcp/grants")
+            Path::new("/Users/me/Library/Caches/plugboard/grants")
         );
-        assert_eq!(p.logs, Path::new("/Users/me/Library/Logs/wa-mcp"));
+        assert_eq!(p.logs, Path::new("/Users/me/Library/Logs/plugboard"));
         assert!(p.system_hooks);
+    }
+
+    #[test]
+    fn legacy_moves_map_each_old_wa_mcp_folder_to_its_new_place() {
+        let home = Path::new("/Users/me");
+        let p = Paths::for_home(home);
+        let lib = "/Users/me/Library";
+        let pairs: Vec<(String, String)> = p
+            .legacy_moves(home)
+            .into_iter()
+            .map(|(from, to)| (from.display().to_string(), to.display().to_string()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (
+                    format!("{lib}/Application Support/wa-mcp.noindex"),
+                    format!("{lib}/Application Support/plugboard.noindex"),
+                ),
+                (
+                    format!("{lib}/Caches/wa-mcp"),
+                    format!("{lib}/Caches/plugboard"),
+                ),
+                (
+                    format!("{lib}/Logs/wa-mcp"),
+                    format!("{lib}/Logs/plugboard")
+                ),
+            ]
+        );
+        assert!(!p.clone().without_system_hooks().system_hooks);
+    }
+
+    #[test]
+    fn an_override_root_has_nothing_to_move() {
+        let p = Paths::under("/x/home");
+        assert!(p.legacy_moves(Path::new("/Users/me")).is_empty());
+        let other = Paths::for_home(Path::new("/Users/someone"));
+        assert!(other.legacy_moves(Path::new("/Users/me")).is_empty());
     }
 
     #[test]

@@ -433,6 +433,25 @@ impl Store {
         Ok(())
     }
 
+    /// Points tracked files under `from` at the same place under `to`, after
+    /// the cache folder moved. Returns how many records changed.
+    pub fn relocate_media(&mut self, from: &Path, to: &Path) -> Result<usize, StoreError> {
+        let prefix = |dir: &Path| {
+            dir.to_str()
+                .map(|s| format!("{}/", s.trim_end_matches('/')))
+                .ok_or(StoreError::InvalidState)
+        };
+        let (from, to) = (prefix(from)?, prefix(to)?);
+        // SQLite's substr and length count characters, so count them here too.
+        let chars = i64::try_from(from.chars().count()).map_err(|_| StoreError::InvalidState)?;
+        let changed = self.conn.execute(
+            "UPDATE media_files SET path = ?2 || substr(path, ?3 + 1)
+             WHERE substr(path, 1, ?3) = ?1",
+            params![from, to, chars],
+        )?;
+        Ok(changed)
+    }
+
     /// Every tracked media file, to find orphans after a crash.
     pub fn all_media_paths(&self) -> Result<Vec<PathBuf>, StoreError> {
         let paths: Vec<String> = self
