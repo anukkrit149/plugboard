@@ -1,9 +1,11 @@
-# wa-mcp
+# Plugboard
 
-wa-mcp links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself.
+**Plug your WhatsApp into your coding agent, with you as the operator.**
+
+Plugboard (the command is `wa-mcp`) links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself.
 
 > [!WARNING]
-> **wa-mcp is an unofficial client.** It is not affiliated with, endorsed by, or supported by WhatsApp or Meta. It speaks the WhatsApp Web protocol through the open-source [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library, which WhatsApp's terms of service do not allow. **WhatsApp can ban any number used with it, temporarily or permanently.** Use a spare number you can afford to lose, not your personal or main business number. You are responsible for how you use it.
+> **Plugboard is an unofficial client.** It is not affiliated with, endorsed by, or supported by WhatsApp or Meta. It speaks the WhatsApp Web protocol through the open-source [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library, which WhatsApp's terms of service do not allow. **WhatsApp can ban any number used with it, temporarily or permanently.** Use a spare number you can afford to lose, not your personal or main business number. You are responsible for how you use it.
 
 ## Known limits
 
@@ -25,8 +27,8 @@ wa-mcp links a WhatsApp number to your Mac as a linked device and lets coding ag
 
 ```bash
 # 1. Build and install (the daemon starts under launchd)
-git clone <repository-url> wa-mcp
-cd wa-mcp
+git clone <repository-url> plugboard
+cd plugboard
 cargo install --locked --path crates/wa-mcp
 wa-mcp install
 
@@ -266,4 +268,4 @@ The workspace builds on macOS only for now. Tests use a fake WhatsApp session an
 
 ## License
 
-BSD 2-Clause. See [LICENSE](LICENSE). wa-mcp depends on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust), which is MIT licensed.
+BSD 2-Clause. See [LICENSE](LICENSE). Plugboard depends on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust), which is MIT licensed.
