@@ -115,6 +115,7 @@ plugboard account describe work --clear
 | Command | What it does |
 |---|---|
 | `plugboard status` | Health of every account: state, masked number, chat and message counts |
+| `plugboard account rename <old> <new>` | Rename an account's label (Touch ID). Grants, allowlists, subscriptions, and aliases follow the new name |
 | `plugboard reconnect <label>` | Resume an account that was replaced by another client or was outdated |
 | `plugboard logout <label>` | Unlink the account and delete its keys (Touch ID) |
 | `plugboard chats [query] [--account <label>]` | Find chats and their IDs, for example to allowlist a group |
@@ -275,7 +276,7 @@ The page shows counts and chat names only, never message text, so a hostile mess
 
 ## Coming soon
 
-Renaming accounts, approving held sends from the dashboard, and Linux support.
+Approving held sends and editing descriptions and aliases from the dashboard, and Linux support.
 
 ## Development
 
