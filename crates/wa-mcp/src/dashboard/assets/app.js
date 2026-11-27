@@ -351,8 +351,15 @@ function renameEditor(account) {
 }
 
 // How a chat reads on the page: its name, its masked number, or what it is.
+// Unnamed groups in the picker show the end of their ID, so two of them
+// can be told apart.
 function chatTitle(chat) {
-  const title = chat.name || chat.number || (chat.is_group ? "Unnamed group" : "Unnamed chat");
+  let unnamed = chat.is_group ? "Unnamed group" : "Unnamed chat";
+  if (typeof chat.id === "string") {
+    const user = chat.id.split("@")[0];
+    if (user.length > 4) unnamed += " ending " + user.slice(-4);
+  }
+  const title = chat.name || chat.number || unnamed;
   return chat.is_group && chat.name ? title + " (group)" : title;
 }
 
