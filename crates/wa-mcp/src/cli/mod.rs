@@ -2,6 +2,7 @@
 
 mod account;
 mod connect;
+mod dashboard;
 mod doctor;
 mod install;
 mod logging;
@@ -9,6 +10,7 @@ mod outbox;
 mod status;
 
 pub use connect::{ConnectArgs, channel_command, connect_command, connect_warning, print_snippet};
+pub use dashboard::open_browser;
 pub use doctor::{Check, DoctorFacts, doctor_report};
 pub use install::{
     AGENT_LABEL, InstallEnv, RecordingRunner, RunOutput, Runner, SystemRunner, install, plist,
@@ -94,6 +96,12 @@ enum Command {
     Disconnect,
     /// Show the health of every account.
     Status,
+    /// Open the local dashboard in your browser until Ctrl-C.
+    Dashboard {
+        /// Print the sign-in link instead of opening a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Check the install, permissions, and disk protections.
     Doctor,
     /// Review messages waiting for approval.
@@ -378,6 +386,9 @@ pub async fn run() -> anyhow::Result<()> {
             let status = admin(&Paths::resolve()?, AdminRequest::Status).await?;
             println!("{}", render_status(&status));
             Ok(())
+        }
+        Command::Dashboard { no_open } => {
+            dashboard::run(&runner, &Paths::resolve()?, !no_open).await
         }
         Command::Doctor => {
             let env = InstallEnv::discover()?;

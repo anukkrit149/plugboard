@@ -156,6 +156,7 @@ All new requests are additive. The IPC version is bumped, because the design ref
 |---|---|
 | `GET /?token=…` | Swaps the one-time token for a session cookie and redirects to `/` |
 | `GET /` and static assets | The page |
+| `GET /api/daemon` | Whether the daemon answers on its socket, so the page can show the fix when it doesn't |
 | `GET /api/accounts` | Account cards: label, description, masked phone, state, last connected, counts |
 | `GET /api/accounts/{label}/phone` | The full number, for the reveal click |
 | `GET /api/events` | Server-sent events relayed from the daemon's Watch stream |

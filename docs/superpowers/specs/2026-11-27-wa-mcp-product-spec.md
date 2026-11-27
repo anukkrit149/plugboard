@@ -94,7 +94,7 @@ Send modes (`off`, `approve`, `allowlist`), Touch ID approval, rate limits, outb
 - [x] A send to an allowlisted chat goes out immediately within rate limits
 - [x] A send whose outcome is unknown is never retried automatically
 
-#### P0-4 Local dashboard — **Not started**
+#### P0-4 Local dashboard — **Partial** (security shell done)
 
 A local web page, opened with `wa-mcp dashboard`, showing every account and its traffic.
 
@@ -240,17 +240,17 @@ The daemon is coupled to macOS in three places: Touch ID (`owner_auth.rs`), noti
 | MCP tools for agents (P0-2) | **Done** | 14 tools |
 | Send controls and approval (P0-3) | **Done** | Touch ID, rate limits, audit |
 | Storage, search, sender deletion | **Done** | Covered by the design, not repeated here |
-| Tests | **Done** | 409 passing on 2026-11-27 |
+| Tests | **Done** | 422 passing on 2026-11-27 |
 | Real-account acceptance (P0-10) | **Partial** | 1 number passed. 4 accounts, 72-hour soak, and media remain |
 | Phone number and counts (P0-6) | **Done** | In `wa-mcp status` and the Watch stream. Real-account check pending |
 | Account names and descriptions (P0-7) | **Partial** | Descriptions done from the CLI. Rename not started |
-| Dashboard (P0-4, P0-5) | **Not started** | |
+| Dashboard (P0-4, P0-5) | **Partial** | `wa-mcp dashboard` serves a locked-down local page. No account cards or linking yet |
 | Chat aliases (P0-8) | **Not started** | |
 | Open-source readiness (P0-9) | **Not started** | No README, license, CI, or packaging |
 | Full message contents (P1-1) | **Partial** | Text and media done. Location, contacts, reactions, polls not |
 | Linux (P1-6) | **Not started** | |
 
-**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 4 of 10 P0 requirements are done, 3 are partial, and 3 haven't started. The remaining P0 work is mostly product surface: account rename, the dashboard, aliases, and release packaging.
+**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 4 of 10 P0 requirements are done, 4 are partial, and 2 haven't started. The remaining P0 work is mostly product surface: account rename, the dashboard, aliases, and release packaging.
 
 ## 8. Success metrics
 
