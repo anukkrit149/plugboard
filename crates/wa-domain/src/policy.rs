@@ -177,6 +177,25 @@ impl RateLimiter {
         }
     }
 
+    /// Moves an account's send history to its new label, so renaming an
+    /// account never resets its limits.
+    pub fn rename_account(&mut self, from: &AccountLabel, to: &AccountLabel) {
+        if let Some(times) = self.accounts.remove(from) {
+            self.accounts.insert(to.clone(), times);
+        }
+        let moved: Vec<(AccountLabel, String)> = self
+            .chats
+            .keys()
+            .filter(|(account, _)| account == from)
+            .cloned()
+            .collect();
+        for key in moved {
+            if let Some(times) = self.chats.remove(&key) {
+                self.chats.insert((to.clone(), key.1), times);
+            }
+        }
+    }
+
     /// Record a send and drop expired timestamps, so memory stays bounded.
     pub fn record(&mut self, account: &AccountLabel, chat: &str, now_ms: u64) {
         insert_sorted(self.accounts.entry(account.clone()).or_default(), now_ms);

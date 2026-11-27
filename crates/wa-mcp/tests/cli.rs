@@ -108,8 +108,9 @@ fn connect_warns_about_shell_boundary_and_prints_deny_rules() {
     assert!(text.contains("Bash(plugboard outbox"));
     assert!(text.contains("Bash(plugboard allowlist"));
     assert!(text.contains("Bash(plugboard alias *)"));
-    // Descriptions reach agents as trusted text, so agents mustn't write them.
-    assert!(text.contains("Bash(plugboard account"));
+    // Descriptions reach agents as trusted text, so agents mustn't write them,
+    // and `account rename` is the owner's too.
+    assert!(text.contains("Bash(plugboard account *)"));
     // The dashboard holds owner power, and `--no-open` prints its sign-in link.
     assert!(text.contains("Bash(plugboard dashboard)"));
     assert!(text.contains("Bash(plugboard dashboard *)"));

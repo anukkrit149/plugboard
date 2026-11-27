@@ -16,6 +16,7 @@ mod outbox;
 mod paths;
 mod policy;
 mod queries;
+mod rename;
 mod schema;
 mod subscriptions;
 

@@ -150,6 +150,9 @@ enum AccountCommand {
         #[arg(long, conflicts_with = "text")]
         clear: bool,
     },
+    /// Give an account a new label (Touch ID). Its messages, aliases, send
+    /// policy and project access move with it.
+    Rename { label: String, new_label: String },
 }
 
 #[derive(Subcommand)]
@@ -355,6 +358,27 @@ pub async fn run() -> anyhow::Result<()> {
             } else {
                 println!("Updated the description of {name}.");
             }
+            Ok(())
+        }
+        Command::Account {
+            command:
+                AccountCommand::Rename {
+                    label: name,
+                    new_label,
+                },
+        } => {
+            let reply = admin(
+                &Paths::resolve()?,
+                AdminRequest::RenameAccount {
+                    from: label(&name)?,
+                    to: new_label,
+                },
+            )
+            .await?;
+            let to = reply["to"].as_str().unwrap_or_default();
+            println!(
+                "Renamed {name} to {to}. Projects connected to it keep their access under the new name."
+            );
             Ok(())
         }
         Command::Login { label: name, phone } => {

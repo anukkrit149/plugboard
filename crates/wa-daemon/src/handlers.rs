@@ -121,6 +121,25 @@ fn filter_default_account(filter: &EventFilter, granted: &[AccountLabel]) -> Opt
         .or_else(|| only(granted))
 }
 
+fn unknown_account(label: &AccountLabel) -> IpcError {
+    IpcError::new(
+        ErrorCode::NotFound,
+        format!("there is no account named {label}"),
+    )
+}
+
+fn label_taken(label: &AccountLabel) -> IpcError {
+    invalid(&format!(
+        "an account named {label} already exists. Pick another name."
+    ))
+}
+
+fn linking_refusal(label: &AccountLabel) -> IpcError {
+    invalid(&format!(
+        "{label} is being linked. Finish or cancel linking, then rename it."
+    ))
+}
+
 fn store_error(e: StoreError) -> IpcError {
     match e {
         StoreError::NotFound => IpcError::new(ErrorCode::NotFound, "not found"),
@@ -1331,6 +1350,7 @@ impl Service {
                 Ok(json!({ "grant_id": grant.id, "token": token }))
             }
             AdminRequest::Disconnect { project } => self.disconnect(project).await,
+            AdminRequest::RenameAccount { from, to } => self.rename_account(from, to).await,
             AdminRequest::Reconnect { label } => self.reconnect(label).await,
             AdminRequest::ListChats { account, query } => {
                 let (page, aliases) = store
@@ -1490,6 +1510,141 @@ impl Service {
             .map_err(store_error)?;
         self.audit_admin("account.unlink", Some(label), None).await;
         Ok(json!({ "unlinked": true }))
+    }
+
+    /// Renames an account (Touch ID). Its session stops, its key folder moves,
+    /// every stored row follows the new label in one transaction, and the
+    /// session starts again under the new label if it was running. Grants
+    /// name the account by label, so connected projects keep their access to
+    /// it and gain nothing else. Every refusal happens before the prompt.
+    async fn rename_account(&self, from: AccountLabel, to: String) -> Result<Value, IpcError> {
+        let to = AccountLabel::parse(to.trim()).map_err(|_| {
+            invalid(
+                "account labels are up to 32 lowercase letters, digits, `-`, and `_`, \
+                 starting with a letter or digit",
+            )
+        })?;
+        if to == from {
+            return Err(invalid(&format!("the account is already called {to}")));
+        }
+        let rows = self
+            .store
+            .call(|s| s.list_accounts())
+            .await
+            .map_err(store_error)?;
+        let row = rows
+            .iter()
+            .find(|row| row.label == from)
+            .ok_or_else(|| unknown_account(&from))?;
+        if rows.iter().any(|row| row.label == to) {
+            return Err(label_taken(&to));
+        }
+        self.refuse_rename_while_linking(row)?;
+        if self.paths.accounts.join(to.as_str()).exists() {
+            return Err(invalid(&format!(
+                "a folder named {to} is already in Plugboard's accounts folder. Move it away, then try again."
+            )));
+        }
+        self.confirm_owner(&format!("rename WhatsApp account {from} to {to}"))
+            .await?;
+        // The prompt can stay open for a while. Holding both labels as if they
+        // were linking keeps a login from starting while the account moves.
+        if !self.supervisor.claim_pairing(&from) {
+            return Err(linking_refusal(&from));
+        }
+        if !self.supervisor.claim_pairing(&to) {
+            self.supervisor.release_pairing(&from);
+            return Err(label_taken(&to));
+        }
+        let result = self.move_account(&from, &to).await;
+        self.supervisor.release_pairing(&from);
+        self.supervisor.release_pairing(&to);
+        let resume = result?;
+        if let Some(status) = resume {
+            self.supervisor.start_for_status(&to, &status);
+        }
+        Ok(json!({ "renamed": true, "from": from.as_str(), "to": to.as_str() }))
+    }
+
+    fn refuse_rename_while_linking(&self, row: &AccountRow) -> Result<(), IpcError> {
+        if self.supervisor.is_pairing(&row.label)
+            || self.current_status(row) == AccountStatus::Linking
+        {
+            return Err(linking_refusal(&row.label));
+        }
+        Ok(())
+    }
+
+    /// Does the rename with both labels held. Returns the status to restart
+    /// the session with, or `None` if it wasn't running. On failure the folder
+    /// is moved back and the session restarted under the old label.
+    async fn move_account(
+        &self,
+        from: &AccountLabel,
+        to: &AccountLabel,
+    ) -> Result<Option<AccountStatus>, IpcError> {
+        let row = self.account_row(from).await?;
+        // Both labels are claimed here, so only a link that began before the
+        // claim and left the account `Linking` can still be in the way.
+        let status = self.current_status(&row);
+        if status == AccountStatus::Linking {
+            return Err(linking_refusal(from));
+        }
+        let resume = self.supervisor.is_running(from).then_some(status);
+        self.supervisor.stop(from).await;
+        self.supervisor.forget(from);
+        let restore = |label: &AccountLabel| {
+            if let Some(status) = &resume {
+                self.supervisor.start_for_status(label, status);
+            }
+        };
+        let (old_dir, new_dir) = (
+            self.paths.accounts.join(from.as_str()),
+            self.paths.accounts.join(to.as_str()),
+        );
+        // Before the database, so a failed move can't leave the new label
+        // without its keys.
+        let moved = match tokio::fs::symlink_metadata(&old_dir).await {
+            Ok(_) if tokio::fs::symlink_metadata(&new_dir).await.is_ok() => {
+                restore(from);
+                return Err(invalid(&format!(
+                    "a folder named {to} is already in Plugboard's accounts folder. Move it away, then try again."
+                )));
+            }
+            Ok(_) => {
+                if tokio::fs::rename(&old_dir, &new_dir).await.is_err() {
+                    restore(from);
+                    return Err(IpcError::new(
+                        ErrorCode::Internal,
+                        "could not move the account's folder; nothing was renamed",
+                    ));
+                }
+                true
+            }
+            Err(_) => false,
+        };
+        let (old, new, now) = (from.clone(), to.clone(), self.clock.now_ms());
+        let stored = self
+            .store
+            .call(move |s| s.rename_account(&old, &new, now))
+            .await;
+        if let Err(e) = stored {
+            if moved && tokio::fs::rename(&new_dir, &old_dir).await.is_err() {
+                tracing::error!("could not move an account folder back after a failed rename");
+            }
+            restore(from);
+            return Err(match e {
+                StoreError::NotFound => unknown_account(from),
+                StoreError::InvalidState => label_taken(to),
+                other => store_error(other),
+            });
+        }
+        self.gate.rename_account(from, to).await;
+        let mut attempts = self.link_attempts.lock().expect("link lock");
+        if let Some(times) = attempts.remove(from.as_str()) {
+            attempts.insert(to.as_str().to_owned(), times);
+        }
+        Ok(resume)
     }
 
     async fn disconnect(&self, project: String) -> Result<Value, IpcError> {

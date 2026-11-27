@@ -269,3 +269,20 @@ fn limiter_debug_hides_chat_ids() {
     r.record(&a(), "15550001111@s.whatsapp.net", 0);
     assert!(!format!("{r:?}").contains("15550001111"));
 }
+
+#[test]
+fn renaming_an_account_keeps_its_send_history() {
+    let mut r = RateLimiter::new();
+    let renamed = AccountLabel::parse("sales").unwrap();
+    for t in 0..5 {
+        r.record(&a(), "c@s.whatsapp.net", t * 10_000);
+    }
+    r.record(&other(), "c@s.whatsapp.net", 0);
+    r.rename_account(&a(), &renamed);
+    // Spacing and the per-chat limit both carry over to the new label.
+    assert!(r.check(&renamed, "x@s.whatsapp.net", 41_000).is_err());
+    assert!(r.check(&renamed, "c@s.whatsapp.net", 60_000).is_err());
+    assert!(r.check(&renamed, "x@s.whatsapp.net", 60_000).is_ok());
+    assert!(r.check(&a(), "c@s.whatsapp.net", 41_000).is_ok());
+    assert_eq!(r.tracked_events(), 12);
+}
