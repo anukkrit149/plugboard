@@ -29,7 +29,7 @@ Plugboard (the command is `plugboard`) links a WhatsApp number to your Mac as a 
 
 ```bash
 # 1. Build and install (the daemon starts under launchd)
-git clone <repository-url> plugboard
+git clone https://github.com/anukkrit149/plugboard.git
 cd plugboard
 cargo install --locked --path crates/wa-mcp
 plugboard install
@@ -58,8 +58,8 @@ Installing is two steps:
 **Download a release:** each release has a tarball for Apple Silicon (`aarch64-apple-darwin`) and one for Intel Macs (`x86_64-apple-darwin`), plus a `SHA256SUMS` file. For example, on Apple Silicon:
 
 ```bash
-curl -LO https://github.com/<owner>/<repo>/releases/download/v0.1.0/plugboard-0.1.0-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/<owner>/<repo>/releases/download/v0.1.0/SHA256SUMS
+curl -LO https://github.com/anukkrit149/plugboard/releases/download/v0.1.0/plugboard-0.1.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/anukkrit149/plugboard/releases/download/v0.1.0/SHA256SUMS
 shasum -a 256 -c --ignore-missing SHA256SUMS
 tar -xzf plugboard-0.1.0-aarch64-apple-darwin.tar.gz
 ./plugboard-0.1.0-aarch64-apple-darwin/plugboard install
@@ -69,10 +69,10 @@ Then make sure `~/.local/bin` is on your `PATH`, so `plugboard` works in any fol
 
 Projects you connect run `~/.local/bin/plugboard`, so **after upgrading, run `plugboard install` again**. It replaces that copy and restarts the daemon.
 
-Once the repository is public you can also install straight from git. The package is still called `wa-mcp`, and it installs the `plugboard` command. This ignores `rust-toolchain.toml`, so your default toolchain must be Rust 1.95 or newer:
+You can also install straight from git. The package is still called `wa-mcp`, and it installs the `plugboard` command. This ignores `rust-toolchain.toml`, so your default toolchain must be Rust 1.95 or newer:
 
 ```bash
-cargo install --locked --git <repository-url> wa-mcp
+cargo install --locked --git https://github.com/anukkrit149/plugboard wa-mcp
 ```
 
 Check the install at any time:

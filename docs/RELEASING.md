@@ -1,6 +1,6 @@
 # Releasing Plugboard
 
-A release starts when you push a version tag. The [release workflow](../.github/workflows/release.yml) builds the binaries and creates a **draft** GitHub release. Nothing is public until you publish the draft.
+A release starts when you push a version tag to `origin`, the GitHub repository at https://github.com/anukkrit149/plugboard. Releases are cut from `main`. The [release workflow](../.github/workflows/release.yml) builds the binaries and creates a **draft** GitHub release. Nothing is public until you publish the draft.
 
 ## Before you tag
 

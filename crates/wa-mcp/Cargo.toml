@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 # whatsapp-rust is a git dependency, which crates.io does not accept.
 publish = false
 description = "Connect a WhatsApp number to coding agents over MCP, with local send controls"
