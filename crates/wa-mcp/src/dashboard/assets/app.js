@@ -18,8 +18,9 @@ const STATE_NAMES = {
 const revealed = new Map();
 let events = null;
 let reloadTimer = null;
-// Whether the owner opened the "Add number" steps, so a refresh keeps them.
-let showSteps = false;
+// The open pairing stream, while a number is being linked.
+let pairing = null;
+let accountCount = 0;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -132,6 +133,14 @@ function card(account) {
     fact("Undecryptable", account.undecryptable.toLocaleString());
   }
   item.append(facts);
+
+  if (account.state === "unlinked" || account.state === "logged_out") {
+    const link = el("button", "secondary", "Link this number");
+    link.type = "button";
+    link.dataset.focusKey = "link:" + account.label;
+    link.addEventListener("click", () => openForm(account.label));
+    item.append(link);
+  }
   return item;
 }
 
@@ -139,20 +148,313 @@ function emptyState() {
   const box = el("div", "empty");
   box.append(el("h2", null, "No numbers yet"));
   box.append(el("p", "muted", "Link a WhatsApp number so your agents can read and send through it."));
-  const steps = el("p", "steps");
-  steps.hidden = !showSteps;
-  withCommand(steps, "Linking from this page is coming soon. For now, in a terminal run", "wa-mcp account add <label>");
-  withCommand(steps, ", then", "wa-mcp login <label>");
-  const button = el("button", "primary", "Add number");
+  const button = el("button", "primary add-number", "Add number");
   button.type = "button";
-  button.hidden = showSteps;
-  button.addEventListener("click", () => {
-    showSteps = true;
-    steps.hidden = false;
-    button.hidden = true;
-  });
-  box.append(button, steps);
+  button.dataset.focusKey = "add";
+  button.addEventListener("click", () => openForm(null));
+  const terminal = el("p", "hint");
+  withCommand(terminal, "Or in a terminal, run", "wa-mcp account add <label>");
+  withCommand(terminal, ", then", "wa-mcp login <label>");
+  box.append(button, terminal);
   return box;
+}
+
+// Adding and linking a number happens in a panel outside the cards, so live
+// reloads of the cards leave it alone while someone scans a code.
+
+function linkPanel() {
+  return document.getElementById("link");
+}
+
+function refreshAddButtons() {
+  const open = !linkPanel().hidden;
+  document.getElementById("toolbar").hidden = open || accountCount === 0 || !events;
+  for (const button of document.querySelectorAll(".add-number")) {
+    button.hidden = open;
+  }
+}
+
+function stopPairing() {
+  if (pairing) {
+    pairing.close();
+    pairing = null;
+  }
+}
+
+// Closing the panel closes the pairing stream, which ends the pairing.
+function closePanel() {
+  stopPairing();
+  const panel = linkPanel();
+  panel.hidden = true;
+  panel.replaceChildren();
+  refreshAddButtons();
+  loadAccounts();
+}
+
+function textInput(type, maxLength) {
+  const input = document.createElement("input");
+  input.type = type;
+  input.maxLength = maxLength;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  return input;
+}
+
+function field(id, name, input, hint) {
+  const box = el("div", "field");
+  const caption = el("label", null, name);
+  caption.htmlFor = id;
+  input.id = id;
+  box.append(caption, input);
+  if (hint) {
+    const note = el("p", "hint", hint);
+    note.id = id + "-hint";
+    input.setAttribute("aria-describedby", note.id);
+    box.append(note);
+  }
+  return box;
+}
+
+function modeChoice(onChange) {
+  const set = el("fieldset", "modes");
+  set.append(el("legend", null, "How do you want to link it?"));
+  const option = (value, title, detail, checked) => {
+    const row = el("label", "mode");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "mode";
+    radio.value = value;
+    radio.checked = checked;
+    radio.addEventListener("change", onChange);
+    const text = el("span");
+    text.append(el("strong", null, title), " ", el("span", "muted", detail));
+    row.append(radio, text);
+    return row;
+  };
+  set.append(
+    option("qr", "QR code", "Scan it with WhatsApp on your phone.", true),
+    option("code", "Pairing code", "Type an 8-character code into WhatsApp instead.", false),
+  );
+  return set;
+}
+
+function pairingPath(label) {
+  return "/api/accounts/" + encodeURIComponent(label) + "/pairing";
+}
+
+// Asks the dashboard to start linking. Resolves to { label, mode } or { error }.
+async function startLink(path, body) {
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (response.status === 403) {
+      return { error: "This page has expired. Run wa-mcp dashboard again." };
+    }
+    let reply = {};
+    try {
+      reply = await response.json();
+    } catch {
+      reply = {};
+    }
+    if (response.ok && typeof reply.label === "string") {
+      return { label: reply.label, mode: reply.mode === "code" ? "code" : "qr" };
+    }
+    return { error: typeof reply.error === "string" ? reply.error : "That didn't work. Try again." };
+  } catch {
+    return { error: "The dashboard stopped. Run wa-mcp dashboard again." };
+  }
+}
+
+// The form for a new number, or for linking `existing`, an account that was
+// added but isn't linked.
+function openForm(existing) {
+  stopPairing();
+  const form = el("form", "link-form");
+  form.noValidate = true;
+  const title = el("h2", null, existing ? "Link " + existing : "Add a number");
+  title.id = "link-title";
+  form.append(title);
+
+  let labelInput = null;
+  let descriptionInput = null;
+  let phoneInput = null;
+  let phoneField = null;
+  const chosen = () => {
+    const checked = form.querySelector("input[name=mode]:checked");
+    return checked ? checked.value : "qr";
+  };
+  if (!existing) {
+    labelInput = textInput("text", 32);
+    labelInput.autocapitalize = "none";
+    form.append(field(
+      "link-label",
+      "Label",
+      labelInput,
+      "A short name agents use for this number, like work or support. Lowercase letters, digits, - and _.",
+    ));
+    descriptionInput = textInput("text", 280);
+    form.append(field(
+      "link-description",
+      "Description (optional)",
+      descriptionInput,
+      "One line telling agents what this number is for.",
+    ));
+  }
+  form.append(modeChoice(() => {
+    if (phoneField) phoneField.hidden = chosen() !== "code";
+  }));
+  if (existing) {
+    form.append(el("p", "hint", "A pairing code is for the number already saved for " + existing + "."));
+  } else {
+    phoneInput = textInput("tel", 24);
+    phoneInput.inputMode = "tel";
+    phoneField = field(
+      "link-phone",
+      "Phone number",
+      phoneInput,
+      "The number you're linking, with its country code, like +44 7700 900123.",
+    );
+    phoneField.hidden = true;
+    form.append(phoneField);
+  }
+
+  const problem = el("p", "error");
+  problem.setAttribute("role", "alert");
+  problem.hidden = true;
+  const go = el("button", "primary", "Continue");
+  go.type = "submit";
+  const cancel = el("button", "secondary", "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", closePanel);
+  const actions = el("div", "actions");
+  actions.append(go, cancel);
+  form.append(problem, actions);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const mode = chosen();
+    let path = "/api/accounts";
+    let body;
+    if (existing) {
+      path = pairingPath(existing);
+      body = { mode };
+    } else {
+      body = { label: labelInput.value.trim(), description: descriptionInput.value, mode };
+      if (mode === "code") body.phone = phoneInput.value;
+    }
+    go.disabled = true;
+    problem.hidden = true;
+    const result = await startLink(path, body);
+    go.disabled = false;
+    if (result.label) {
+      showPairing(result.label, result.mode);
+    } else {
+      problem.textContent = result.error;
+      problem.hidden = false;
+    }
+  });
+
+  const panel = linkPanel();
+  panel.replaceChildren(form);
+  panel.hidden = false;
+  refreshAddButtons();
+  (labelInput || form.querySelector("input[name=mode]")).focus();
+}
+
+// WhatsApp shows pairing codes as two groups of four.
+function spaced(code) {
+  return code.length === 8 && !code.includes("-") ? code.slice(0, 4) + "-" + code.slice(4) : code;
+}
+
+// Streams the QR codes or the pairing code for `label`, then how it ended.
+function showPairing(label, mode) {
+  stopPairing();
+  const title = el("h2", null, "Link " + label);
+  title.id = "link-title";
+  title.tabIndex = -1;
+  const status = el("p", "muted", "Starting…");
+  status.setAttribute("role", "status");
+  const stage = el("div", "stage");
+  const actions = el("div", "actions");
+  const cancel = el("button", "secondary", "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", closePanel);
+  actions.append(cancel);
+  const panel = linkPanel();
+  panel.replaceChildren(title, status, stage, actions);
+  panel.hidden = false;
+  refreshAddButtons();
+  title.focus();
+
+  let finished = false;
+  const finish = (message, linked) => {
+    finished = true;
+    stopPairing();
+    stage.replaceChildren();
+    status.className = linked ? "success" : "error";
+    status.textContent = message;
+    actions.replaceChildren();
+    if (!linked) {
+      const again = el("button", "primary", "Try again");
+      again.type = "button";
+      again.addEventListener("click", async () => {
+        again.disabled = true;
+        const result = await startLink(pairingPath(label), { mode });
+        if (result.label) {
+          showPairing(label, mode);
+        } else {
+          again.disabled = false;
+          status.textContent = result.error;
+        }
+      });
+      actions.append(again);
+    }
+    const done = el("button", linked ? "primary" : "secondary", linked ? "Done" : "Close");
+    done.type = "button";
+    done.addEventListener("click", closePanel);
+    actions.append(done);
+    loadAccounts();
+  };
+
+  const source = new EventSource(pairingPath(label));
+  pairing = source;
+  source.addEventListener("pairing", (event) => {
+    if (finished) return;
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (data.kind === "qr" && typeof data.image === "string"
+        && data.image.startsWith("data:image/svg+xml;base64,")) {
+      const image = document.createElement("img");
+      image.className = "qr";
+      image.src = data.image;
+      image.width = 264;
+      image.height = 264;
+      image.alt = "QR code to link " + label;
+      status.className = "";
+      status.textContent = "On your phone, open WhatsApp, go to Settings > Linked devices > Link a device, and scan this code.";
+      stage.replaceChildren(image, el("p", "hint", "The code changes every few seconds until it's scanned."));
+    } else if (data.kind === "code" && typeof data.code === "string") {
+      status.className = "";
+      status.textContent = "On your phone, open WhatsApp, go to Settings > Linked devices > Link a device > Link with phone number instead, and enter this code.";
+      stage.replaceChildren(el("p", "pair-code", spaced(data.code)));
+    } else if (data.kind === "linked") {
+      finish("Linked. " + label + " is connecting now.", true);
+    } else if (data.kind === "failed" || data.kind === "exhausted") {
+      finish(typeof data.message === "string" ? data.message : "Linking didn't finish. Try again.", false);
+    }
+  });
+  // A dropped stream can't resume: its permission to link is spent.
+  source.addEventListener("error", () => {
+    if (!finished) finish("Linking stopped before it finished. Try again.", false);
+  });
 }
 
 async function loadAccounts() {
@@ -173,7 +475,9 @@ async function loadAccounts() {
     const focused = document.activeElement && document.activeElement.dataset
       ? document.activeElement.dataset.focusKey
       : undefined;
+    accountCount = accounts.length;
     list.replaceChildren(...(accounts.length ? accounts.map(card) : [emptyState()]));
+    refreshAddButtons();
     if (focused) {
       const again = [...list.querySelectorAll("[data-focus-key]")].find(
         (node) => node.dataset.focusKey === focused,
@@ -231,7 +535,9 @@ async function checkDaemon() {
       }
     } else {
       closeEvents();
+      accountCount = 0;
       document.getElementById("accounts").replaceChildren();
+      refreshAddButtons();
       show("The wa-mcp daemon isn't running. Start it with", "down", "wa-mcp install");
     }
   } catch {
@@ -240,6 +546,7 @@ async function checkDaemon() {
   }
 }
 
+document.getElementById("add").addEventListener("click", () => openForm(null));
 checkDaemon();
 setInterval(checkDaemon, 10000);
 // Keeps "min ago" times current between events.
