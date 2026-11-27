@@ -13,7 +13,7 @@ Plugboard (the command is `plugboard`) links a WhatsApp number to your Mac as a 
 - **Unofficial protocol library.** A WhatsApp change can break linking or messaging until whatsapp-rust catches up.
 - **Up to four accounts** per Mac.
 - **Shell access is outside the boundary.** Plugboard controls what agents can do through its MCP tools. An agent that can run any shell command as your macOS user can read the data folder directly. See [Security](#security) for the deny rules that close the obvious paths.
-- **The dashboard is read-only** for now. Linking, approving, and editing still happen in the terminal.
+- **The dashboard can link numbers but otherwise only shows status** for now. Approving sends, aliases, and other edits still happen in the terminal.
 
 ## Requirements
 
@@ -168,7 +168,7 @@ They stop Claude Code from reading or editing the data folder and from running o
 | Tool | Purpose |
 |---|---|
 | `list_accounts` | Granted accounts, their health and descriptions |
-| `list_chats` | Recent or matching chats |
+| `list_chats` | Recent or matching chats, with the alias you gave each one |
 | `get_messages` | Messages in a chat, paginated |
 | `search_messages` | Full-text search with filters |
 | `get_contact` | Contact details known locally |
@@ -179,7 +179,9 @@ They stop Claude Code from reading or editing the data folder and from running o
 | `get_send_status` | Check a send in the outbox |
 | `link_account` | Start pair-code linking for an existing label that has a stored number |
 
-No tool can approve a send, change send policy or allowlists, create or widen a grant, unlink an account, or delete messages.
+Wherever a tool takes a chat, an agent can pass a phone number, a chat ID, or one of your [chat aliases](#chat-aliases) as `alias` or `account/alias`. An unknown alias returns an `unknown_alias` error, and an alias on an account outside the project's grant is refused the same way as that account.
+
+No tool can approve a send, change send policy or allowlists, create or widen a grant, unlink an account, delete messages, or create, rename, or remove an alias.
 
 ### Sending
 
@@ -200,9 +202,26 @@ plugboard allowlist add work <chat>      # let agents message this chat without 
 plugboard allowlist remove work <chat>   # require approval again
 ```
 
-`<chat>` is a phone number or a chat ID from `plugboard chats`. **An allowlist entry is standing approval:** any agent with send access to that account can message the chat, including when a received message prompted it. Be careful with groups, where every member can influence the agent.
+`<chat>` is a phone number, a chat ID from `plugboard chats`, or a chat alias. **An allowlist entry is standing approval:** any agent with send access to that account can message the chat, including when a received message prompted it. Be careful with groups, where every member can influence the agent.
 
 Rate limits apply in every mode: one send per 5 seconds and 20 per hour per account, and 5 per 10 minutes per chat. A send whose outcome is unknown is never retried automatically.
+
+### Chat aliases
+
+Give a chat or group a short name, so you and your agents can write `sales/lead-ravi` instead of a number or group ID:
+
+```bash
+plugboard alias add sales/lead-ravi <chat>        # name a chat Plugboard has already seen
+plugboard alias rename sales/lead-ravi ravi       # fix a typo; it still points at the same chat
+plugboard alias remove sales/ravi
+plugboard alias list [--account sales]
+```
+
+- Names use lowercase letters, digits, and hyphens, up to 32 characters, starting with a letter. The same name can exist on different accounts, but each account has one name per chat and one chat per name.
+- `<chat>` is a phone number or chat ID from `plugboard chats`. Only chats this account has already seen can be named, so an alias can't become a route to a stranger.
+- An alias points at the chat itself, not its display name, and keeps working when WhatsApp switches a contact between phone-number and LID addressing.
+- **An alias never changes who agents can message.** Naming a chat doesn't allowlist it, and renaming or removing an alias leaves the send mode and allowlist as they were. That's why alias commands don't ask for Touch ID. To point a name at a different chat, remove it and add it again.
+- Only you can manage aliases, from the terminal. Changes are written to the audit log.
 
 ### Event subscriptions
 
@@ -212,7 +231,7 @@ Agents usually create subscriptions themselves with `create_subscription` and re
 plugboard subscription add leads --accounts work --chats <chat>,<chat>
 ```
 
-`--senders` filters by sender the same way.
+`--senders` filters by sender the same way. Chats and senders can be chat aliases.
 
 **Experimental:** a Claude Code channel can notify a running session when a subscription has new events. It carries no message text. After the project is connected and the subscription exists:
 
@@ -256,7 +275,7 @@ The page shows counts and chat names only, never message text, so a hostile mess
 
 ## Coming soon
 
-Chat aliases (for example `sales/lead-ravi`), renaming accounts, linking and approving from the dashboard, and Linux support.
+Renaming accounts, approving held sends from the dashboard, and Linux support.
 
 ## Development
 

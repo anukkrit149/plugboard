@@ -19,7 +19,9 @@ pub enum EventType {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventFilter {
     pub accounts: Option<Vec<AccountLabel>>,
+    /// Phone numbers, JIDs, or owner-made chat aliases (`alias` or `account/alias`).
     pub chats: Option<Vec<ChatRef>>,
+    /// Phone numbers, JIDs, or owner-made chat aliases (`alias` or `account/alias`).
     pub senders: Option<Vec<ChatRef>>,
     pub types: Option<Vec<EventType>>,
 }

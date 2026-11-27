@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use wa_domain::{
-    AccountDescription, AccountLabel, AccountStatus, ChatAlias, ChatRef, EventFilter, Grant,
-    MAX_ALIAS_CHARS, MAX_DESCRIPTION_CHARS, RefuseReason, Seq,
+    AccountDescription, AccountLabel, AccountStatus, ChatAlias, ChatRef, ChatView, EventFilter,
+    Grant, MAX_ALIAS_CHARS, MAX_DESCRIPTION_CHARS, RefuseReason, Seq,
 };
 use wa_ipc::{AdminRequest, BridgeRequest, ErrorCode, IpcError};
 use wa_session::{PairingEvent, SessionError};
@@ -194,6 +194,22 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, IpcError> {
 
 fn page_json<T: serde::Serialize>(page: &Page<T>) -> Result<Value, IpcError> {
     Ok(json!({ "items": to_json(&page.items)?, "next_cursor": page.next_cursor }))
+}
+
+/// A page of chats, each with the alias the owner gave it or `null`. The
+/// alias is owner-written, so it sits beside `external_untrusted`, not in it.
+fn chats_json(page: &Page<ChatView>, aliases: &[ChatAliasRow]) -> Result<Value, IpcError> {
+    let mut value = page_json(page)?;
+    if let Some(items) = value["items"].as_array_mut() {
+        for (item, chat) in items.iter_mut().zip(&page.items) {
+            let alias = aliases
+                .iter()
+                .find(|row| row.account == chat.account && row.chat == chat.jid)
+                .map(|row| row.alias.as_str());
+            item["alias"] = json!(alias);
+        }
+    }
+    Ok(value)
 }
 
 fn batch_json(batch: &EventBatch) -> Result<Value, IpcError> {
@@ -447,19 +463,20 @@ impl Service {
                 limit,
                 cursor,
             } => {
-                let page = store
+                let (page, aliases) = store
                     .call(move |s| {
-                        s.list_chats(
+                        let page = s.list_chats(
                             &g,
                             account.as_ref(),
                             query.as_deref(),
                             limit.unwrap_or(DEFAULT_LIMIT),
                             cursor.as_deref(),
-                        )
+                        )?;
+                        Ok((page, s.list_chat_aliases(None)?))
                     })
                     .await
                     .map_err(store_error)?;
-                page_json(&page)
+                chats_json(&page, &aliases)
             }
             BridgeRequest::GetMessages {
                 account,
@@ -1316,13 +1333,15 @@ impl Service {
             AdminRequest::Disconnect { project } => self.disconnect(project).await,
             AdminRequest::Reconnect { label } => self.reconnect(label).await,
             AdminRequest::ListChats { account, query } => {
-                let page = store
+                let (page, aliases) = store
                     .call(move |s| {
-                        s.admin_list_chats(account.as_ref(), query.as_deref(), DEFAULT_LIMIT)
+                        let page =
+                            s.admin_list_chats(account.as_ref(), query.as_deref(), DEFAULT_LIMIT)?;
+                        Ok((page, s.list_chat_aliases(None)?))
                     })
                     .await
                     .map_err(store_error)?;
-                page_json(&page)
+                chats_json(&page, &aliases)
             }
             AdminRequest::SetDescription { label, description } => {
                 self.set_description(label, description).await
