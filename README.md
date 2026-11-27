@@ -249,7 +249,14 @@ plugboard dashboard
 
 This opens a local page that shows one card per account: label, description, masked phone number, connection state, last connected time, chat count, messages today, total messages, and messages that couldn't be decrypted. Counts update live as messages arrive. Press Ctrl-C to stop it. Use `--no-open` to print the sign-in link instead of opening a browser.
 
-The page shows counts and chat names only, never message text, so a hostile message can't inject content into your browser. It is read-only.
+From the page you can also:
+
+- **Add a number.** Link it with a QR code or a pairing code, the same as `plugboard login`.
+- **Edit a description.** Leave it empty to remove it.
+- **Rename an account.** Your Mac asks for Touch ID first, as `plugboard account rename` does. If you deny it, nothing changes.
+- **Manage chat aliases.** Add one by searching for a chat Plugboard has already seen, then rename or remove it. Each chat can have one alias, and each alias names one chat.
+
+The page never shows message text. Chat and contact names come from WhatsApp, so the page shows them as plain text only. A name that contains markup can't run. The page accepts changes only from itself: every change must come from the page's own address and carry its sign-in cookie.
 
 ## Security
 

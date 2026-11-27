@@ -104,6 +104,8 @@ async fn exchange_with_body(
 struct Rig {
     _dir: tempfile::TempDir,
     factory: Arc<FakeSessionFactory>,
+    /// The daemon's Touch ID stand-in. Allows by default.
+    auth: Arc<FakeOwnerAuth>,
     addr: SocketAddr,
     token: String,
     stop: Option<oneshot::Sender<()>>,
@@ -139,16 +141,18 @@ impl Rig {
         factory
             .session(&label("work"))
             .set_own_jid(Some(&format!("{NUMBER}@s.whatsapp.net")));
+        let auth = Arc::new(FakeOwnerAuth::allow());
         let deps = DaemonDeps {
             paths: paths.clone(),
             factory: factory.clone(),
-            auth: Arc::new(FakeOwnerAuth::allow()),
+            auth: auth.clone(),
             notifier: Arc::new(RecordingNotifier::default()),
             clock: Arc::new(SystemClock),
         };
         let daemon = tokio::spawn(DaemonServer::bind(deps).await.unwrap().serve());
         let mut rig = Self::with_socket(dir, paths.socket, daemon).await;
         rig.factory = factory;
+        rig.auth = auth;
         rig
     }
 
@@ -187,6 +191,7 @@ impl Rig {
         Self {
             _dir: dir,
             factory: Arc::new(FakeSessionFactory::default()),
+            auth: Arc::new(FakeOwnerAuth::allow()),
             addr,
             token,
             stop: Some(stop),
@@ -238,6 +243,26 @@ impl Rig {
                 ("Content-Type", "application/json"),
             ],
             &body.to_string(),
+        )
+        .await
+    }
+
+    /// A JSON write from the page itself, with any method. `None` sends no
+    /// body.
+    async fn write(&self, method: &str, path: &str, cookie: &str, body: Option<&Value>) -> Reply {
+        let host = self.host();
+        let origin = self.origin();
+        let body = body.map(Value::to_string).unwrap_or_default();
+        self.send_body(
+            method,
+            path,
+            &[
+                ("Host", &host),
+                ("Cookie", cookie),
+                ("Origin", &origin),
+                ("Content-Type", "application/json"),
+            ],
+            &body,
         )
         .await
     }
@@ -477,6 +502,8 @@ async fn requests_without_the_session_cookie_are_refused() {
         "/api/accounts",
         "/api/accounts/work/phone",
         "/api/events",
+        "/api/chats?account=work",
+        "/api/aliases",
         "/missing",
     ] {
         for bad in ["", "other=1", other_port.as_str(), made_up.as_str()] {
@@ -486,7 +513,15 @@ async fn requests_without_the_session_cookie_are_refused() {
     // Positive control: the same requests with the session cookie, alongside
     // another local app's cookies as a browser would send them.
     let mixed = format!("theme=dark; {cookie}; other=1");
-    for path in ["/", "/app.js", "/app.css", "/api/daemon", "/api/accounts"] {
+    for path in [
+        "/",
+        "/app.js",
+        "/app.css",
+        "/api/daemon",
+        "/api/accounts",
+        "/api/chats?account=work",
+        "/api/aliases",
+    ] {
         assert_eq!(rig.get(path, &mixed).await.status, 200, "{path}");
     }
     assert_eq!(rig.get("/missing", &cookie).await.status, 404);
@@ -1461,6 +1496,684 @@ async fn pairing_streams_end_when_the_dashboard_stops() {
     );
 }
 
+// Editing from the page: descriptions, labels, and chat aliases.
+
+/// The contact whose name is markup, from `hostile_message`.
+const HOSTILE_CHAT: &str = "15551234567@s.whatsapp.net";
+const RAVI_CHAT: &str = "15557654321@s.whatsapp.net";
+const GROUP_CHAT: &str = "120363000000000001@g.us";
+
+/// A text message on `work` in `chat`, from a sender named `name`.
+fn message_in(chat: &str, name: &str, is_group: bool, id: &str) -> SessionInput {
+    let SessionInput::Message(mut message) = hostile_message(id) else {
+        unreachable!()
+    };
+    message.chat = chat.to_owned();
+    message.is_group = is_group;
+    message.sender = if is_group {
+        RAVI_CHAT.to_owned()
+    } else {
+        chat.to_owned()
+    };
+    message.display_name = Some(name.to_owned());
+    SessionInput::Message(message)
+}
+
+impl Rig {
+    /// `work` with three chats seen: the hostile contact, Ravi, and a group.
+    async fn with_chats() -> Self {
+        let rig = Self::with_work().await;
+        rig.factory
+            .session(&label("work"))
+            .deliver(vec![
+                hostile_message("m1"),
+                message_in(RAVI_CHAT, "Ravi", false, "m2"),
+                message_in(GROUP_CHAT, "Ravi", true, "m3"),
+            ])
+            .await
+            .unwrap();
+        rig
+    }
+
+    /// The picker's chats on `account`, waiting up to 2 s for `at_least`.
+    async fn chats(&self, cookie: &str, query: &str, at_least: usize) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let reply = self.get(&format!("/api/chats?{query}"), cookie).await;
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            let body = json(&reply);
+            if body["chats"].as_array().unwrap().len() >= at_least
+                || tokio::time::Instant::now() >= deadline
+            {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn aliases(&self, cookie: &str) -> Vec<Value> {
+        let reply = self.get("/api/aliases", cookie).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        json(&reply)["aliases"].as_array().unwrap().clone()
+    }
+}
+
+fn describe(text: Option<&str>) -> Value {
+    serde_json::json!({ "description": text })
+}
+
+fn new_label(name: &str) -> Value {
+    serde_json::json!({ "label": name })
+}
+
+fn new_alias(alias: &str, chat: &str) -> Value {
+    serde_json::json!({ "alias": alias, "chat": chat })
+}
+
+fn alias_names(aliases: &[Value]) -> Vec<String> {
+    aliases
+        .iter()
+        .map(|a| {
+            format!(
+                "{}/{}",
+                a["account"].as_str().unwrap(),
+                a["alias"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_description_can_be_set_and_cleared_from_the_page() {
+    let rig = Rig::with_work().await;
+    let cookie = rig.sign_in().await;
+    let path = "/api/accounts/work";
+
+    let reply = rig
+        .write(
+            "PATCH",
+            path,
+            &cookie,
+            Some(&describe(Some("  Leads from ads  "))),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(json(&reply)["description"], "Leads from ads");
+    assert_eq!(
+        rig.card(&cookie, "work").await.unwrap()["description"],
+        "Leads from ads"
+    );
+
+    // Refused text leaves it as it was.
+    let too_long = "x".repeat(281);
+    for bad in [
+        describe(Some(&too_long)),
+        describe(Some("two\nlines")),
+        describe(Some("bell\u{7}")),
+        describe(Some("\u{202E}reversed")),
+        serde_json::json!({ "description": 5 }),
+        serde_json::json!({ "description": "x", "label": "other" }),
+        serde_json::json!({}),
+        serde_json::json!({ "colour": "red" }),
+    ] {
+        let reply = rig.write("PATCH", path, &cookie, Some(&bad)).await;
+        assert_eq!(reply.status, 400, "{bad}: {}", reply.body);
+        assert!(json(&reply)["error"].is_string());
+        assert_eq!(
+            rig.card(&cookie, "work").await.unwrap()["description"],
+            "Leads from ads",
+            "{bad}"
+        );
+    }
+    // Exactly 280 characters is allowed.
+    let longest = "y".repeat(280);
+    let reply = rig
+        .write("PATCH", path, &cookie, Some(&describe(Some(&longest))))
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+
+    // `null` and blank text both clear it.
+    for clear in [describe(None), describe(Some("   "))] {
+        let reply = rig.write("PATCH", path, &cookie, Some(&clear)).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert!(json(&reply)["description"].is_null());
+        assert!(rig.card(&cookie, "work").await.unwrap()["description"].is_null());
+    }
+
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/nobody",
+            &cookie,
+            Some(&describe(Some("x"))),
+        )
+        .await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    // Describing never asks for Touch ID.
+    assert_eq!(rig.auth.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_through_the_page_asks_for_touch_id_and_denial_changes_nothing() {
+    let rig = Rig::with_work().await;
+    let cookie = rig.sign_in().await;
+    // The fake reports this number once `sales` starts.
+    rig.factory
+        .session(&label("sales"))
+        .set_own_jid(Some(&format!("{NUMBER}@s.whatsapp.net")));
+
+    rig.auth.set_allowed(false);
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/work",
+            &cookie,
+            Some(&new_label("sales")),
+        )
+        .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(json(&reply)["error"], "Owner approval was denied.");
+    assert_eq!(rig.auth.calls(), 1);
+    assert_eq!(
+        rig.auth.reasons(),
+        ["rename WhatsApp account work to sales"]
+    );
+    let work = rig.card(&cookie, "work").await.unwrap();
+    assert_eq!(work["description"], "Inbound sales leads");
+    assert!(rig.card(&cookie, "sales").await.is_none());
+
+    // Refusals the daemon makes before the prompt never show it.
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/work",
+            &cookie,
+            Some(&new_label("Bad Label")),
+        )
+        .await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/work",
+            &cookie,
+            Some(&new_label("work")),
+        )
+        .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(
+        json(&reply)["error"]
+            .as_str()
+            .unwrap()
+            .contains("already called")
+    );
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/nobody",
+            &cookie,
+            Some(&new_label("sales")),
+        )
+        .await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    assert_eq!(rig.auth.calls(), 1);
+
+    // Approved: the card moves to the new label and its routes follow.
+    rig.auth.set_allowed(true);
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/work",
+            &cookie,
+            Some(&new_label(" sales ")),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(json(&reply)["label"], "sales");
+    assert_eq!(rig.auth.calls(), 2);
+    rig.factory.session(&label("sales")).wait_attached().await;
+    assert!(rig.card(&cookie, "work").await.is_none());
+    let sales = rig.card(&cookie, "sales").await.unwrap();
+    assert_eq!(sales["description"], "Inbound sales leads");
+    let phone = rig.get("/api/accounts/sales/phone", &cookie).await;
+    assert_eq!(phone.status, 200, "{}", phone.body);
+    assert_eq!(json(&phone)["phone"], format!("+{NUMBER}"));
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/sales",
+            &cookie,
+            Some(&describe(Some("Renamed"))),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        rig.get("/api/accounts/work/phone", &cookie).await.status,
+        404
+    );
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/work",
+            &cookie,
+            Some(&describe(Some("x"))),
+        )
+        .await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    // Renaming to a label that's taken is refused before the prompt.
+    let reply = rig
+        .post("/api/accounts", &cookie, &new_account("spare", "qr"))
+        .await;
+    assert_eq!(reply.status, 201, "{}", reply.body);
+    let reply = rig
+        .write(
+            "PATCH",
+            "/api/accounts/sales",
+            &cookie,
+            Some(&new_label("spare")),
+        )
+        .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(rig.auth.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aliases_are_added_renamed_and_removed_as_the_daemon_allows() {
+    let rig = Rig::with_chats().await;
+    let cookie = rig.sign_in().await;
+    rig.chats(&cookie, "account=work", 3).await;
+
+    let reply = rig
+        .write(
+            "POST",
+            "/api/aliases/work",
+            &cookie,
+            Some(&new_alias("lead-ravi", RAVI_CHAT)),
+        )
+        .await;
+    assert_eq!(reply.status, 201, "{}", reply.body);
+    let added = json(&reply);
+    assert_eq!(added["account"], "work");
+    assert_eq!(added["alias"], "lead-ravi");
+    assert_eq!(added["name"], "Ravi");
+    assert_eq!(added["is_group"], false);
+
+    // Refused by the daemon: the name is taken, the chat already has one,
+    // or the chat was never seen.
+    for (body, why) in [
+        (new_alias("lead-ravi", GROUP_CHAT), "already in use"),
+        (new_alias("ravi-again", RAVI_CHAT), "already has an alias"),
+        (
+            new_alias("stranger", "15550009999@s.whatsapp.net"),
+            "already seen",
+        ),
+    ] {
+        let reply = rig
+            .write("POST", "/api/aliases/work", &cookie, Some(&body))
+            .await;
+        assert_eq!(reply.status, 409, "{body}: {}", reply.body);
+        let error = json(&reply)["error"].as_str().unwrap().to_owned();
+        assert!(error.contains(why), "{error}");
+    }
+    // Refused here: not an alias, or not a chat ID from the picker.
+    for body in [
+        new_alias("Lead Ravi", GROUP_CHAT),
+        new_alias("9lead", GROUP_CHAT),
+        new_alias(&"a".repeat(33), GROUP_CHAT),
+        new_alias("vip", "lead-ravi"),
+        new_alias("vip", "work/lead-ravi"),
+        new_alias("vip", "15557654321"),
+        serde_json::json!({ "alias": "vip", "chat": GROUP_CHAT, "account": "work" }),
+    ] {
+        let reply = rig
+            .write("POST", "/api/aliases/work", &cookie, Some(&body))
+            .await;
+        assert_eq!(reply.status, 400, "{body}: {}", reply.body);
+    }
+    let reply = rig
+        .write(
+            "POST",
+            "/api/aliases/nobody",
+            &cookie,
+            Some(&new_alias("vip", GROUP_CHAT)),
+        )
+        .await;
+    assert_ne!(reply.status / 100, 2, "{}", reply.body);
+    assert_eq!(alias_names(&rig.aliases(&cookie).await), ["work/lead-ravi"]);
+
+    // A group can have one too.
+    let reply = rig
+        .write(
+            "POST",
+            "/api/aliases/work",
+            &cookie,
+            Some(&new_alias("vip-group", GROUP_CHAT)),
+        )
+        .await;
+    assert_eq!(reply.status, 201, "{}", reply.body);
+    assert_eq!(json(&reply)["is_group"], true);
+
+    // The picker shows each chat's alias.
+    let chats = rig.chats(&cookie, "account=work", 3).await;
+    let alias_of = |chats: &Value, id: &str| {
+        chats["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|chat| chat["id"] == id)
+            .unwrap()["alias"]
+            .clone()
+    };
+    assert_eq!(alias_of(&chats, RAVI_CHAT), "lead-ravi");
+    assert_eq!(alias_of(&chats, GROUP_CHAT), "vip-group");
+    assert!(alias_of(&chats, HOSTILE_CHAT).is_null());
+
+    // Rename keeps the chat; a taken or invalid name is refused.
+    let path = "/api/aliases/work/lead-ravi";
+    let reply = rig
+        .write(
+            "PATCH",
+            path,
+            &cookie,
+            Some(&serde_json::json!({ "alias": "vip-group" })),
+        )
+        .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    let reply = rig
+        .write(
+            "PATCH",
+            path,
+            &cookie,
+            Some(&serde_json::json!({ "alias": "Ravi!" })),
+        )
+        .await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    let reply = rig
+        .write(
+            "PATCH",
+            path,
+            &cookie,
+            Some(&serde_json::json!({ "alias": "ravi" })),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(json(&reply)["alias"], "ravi");
+    assert_eq!(json(&reply)["name"], "Ravi");
+    let chats = rig.chats(&cookie, "account=work", 3).await;
+    assert_eq!(alias_of(&chats, RAVI_CHAT), "ravi");
+    let reply = rig
+        .write(
+            "PATCH",
+            path,
+            &cookie,
+            Some(&serde_json::json!({ "alias": "other" })),
+        )
+        .await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+
+    // Remove, then removing again finds nothing.
+    let reply = rig
+        .write("DELETE", "/api/aliases/work/ravi", &cookie, None)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(json(&reply)["removed"], true);
+    let reply = rig
+        .write("DELETE", "/api/aliases/work/ravi", &cookie, None)
+        .await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    let reply = rig
+        .write("DELETE", "/api/aliases/work/Not-Valid", &cookie, None)
+        .await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    assert_eq!(alias_names(&rig.aliases(&cookie).await), ["work/vip-group"]);
+    // No alias change asks for Touch ID.
+    assert_eq!(rig.auth.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_names_reach_the_page_only_as_json_strings_and_never_message_text() {
+    let rig = Rig::with_chats().await;
+    let cookie = rig.sign_in().await;
+    let body = rig.chats(&cookie, "account=work", 3).await;
+    let reply = rig.get("/api/chats?account=work", &cookie).await;
+    assert_eq!(reply.header("content-type"), Some("application/json"));
+    assert_eq!(reply.header("x-content-type-options"), Some("nosniff"));
+    assert!(!reply.body.contains(SECRET_TEXT), "{}", reply.body);
+    let chats = body["chats"].as_array().unwrap();
+    assert_eq!(chats.len(), 3, "{body}");
+    let hostile = chats
+        .iter()
+        .find(|chat| chat["id"] == HOSTILE_CHAT)
+        .unwrap();
+    // The markup is a JSON string: data for `textContent`, nothing more.
+    assert_eq!(hostile["name"], SECRET_NAME);
+    assert_eq!(hostile["number"], mask_phone("15551234567"));
+    for chat in chats {
+        let keys: Vec<&str> = chat
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["alias", "id", "is_group", "name", "number"],
+            "{chat}"
+        );
+    }
+    let group = chats.iter().find(|chat| chat["id"] == GROUP_CHAT).unwrap();
+    assert_eq!(group["is_group"], true);
+    assert!(group["number"].is_null());
+
+    // Aliases carry the name the same way.
+    let reply = rig
+        .write(
+            "POST",
+            "/api/aliases/work",
+            &cookie,
+            Some(&new_alias("odd-one", HOSTILE_CHAT)),
+        )
+        .await;
+    assert_eq!(reply.status, 201, "{}", reply.body);
+    let reply = rig.get("/api/aliases", &cookie).await;
+    assert!(!reply.body.contains(SECRET_TEXT), "{}", reply.body);
+    assert_eq!(json(&reply)["aliases"][0]["name"], SECRET_NAME);
+
+    // Search narrows by name, and bad searches are refused.
+    let found = rig.chats(&cookie, "account=work&q=secret-chat", 1).await;
+    let found = found["chats"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["id"], HOSTILE_CHAT);
+    for bad in [
+        "/api/chats".to_owned(),
+        "/api/chats?q=ravi".to_owned(),
+        "/api/chats?account=Not%20Valid".to_owned(),
+        format!("/api/chats?account=work&q={}", "x".repeat(65)),
+    ] {
+        assert_eq!(rig.get(&bad, &cookie).await.status, 400, "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_chat_picker_returns_at_most_25_chats() {
+    let rig = Rig::with_work().await;
+    let cookie = rig.sign_in().await;
+    let batch: Vec<SessionInput> = (0..30)
+        .map(|n| {
+            message_in(
+                &format!("1555000{n:04}@s.whatsapp.net"),
+                &format!("Person {n}"),
+                false,
+                &format!("m{n}"),
+            )
+        })
+        .collect();
+    rig.factory
+        .session(&label("work"))
+        .deliver(batch)
+        .await
+        .unwrap();
+    let body = rig.chats(&cookie, "account=work", 25).await;
+    assert_eq!(body["chats"].as_array().unwrap().len(), 25, "{body}");
+    assert_eq!(body["more"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_edit_needs_the_page_origin_and_the_session_cookie() {
+    let rig = Rig::with_chats().await;
+    let cookie = rig.sign_in().await;
+    rig.chats(&cookie, "account=work", 3).await;
+    let host = rig.host();
+    let host = host.as_str();
+    let own = rig.origin();
+    let own = own.as_str();
+    let cookie = cookie.as_str();
+    let json_type = ("Content-Type", "application/json");
+    let refused: [(&str, Vec<(&str, &str)>); 4] = [
+        (
+            "no Origin",
+            vec![("Host", host), ("Cookie", cookie), json_type],
+        ),
+        (
+            "a foreign Origin",
+            vec![
+                ("Host", host),
+                ("Cookie", cookie),
+                ("Origin", "http://evil.example"),
+                json_type,
+            ],
+        ),
+        (
+            "Origin: null",
+            vec![
+                ("Host", host),
+                ("Cookie", cookie),
+                ("Origin", "null"),
+                json_type,
+            ],
+        ),
+        (
+            "no cookie",
+            vec![("Host", host), ("Origin", own), json_type],
+        ),
+    ];
+    let page = vec![
+        ("Host", host),
+        ("Cookie", cookie),
+        ("Origin", own),
+        json_type,
+    ];
+
+    // Each write: refused four ways with nothing changed, then accepted.
+    let body = describe(Some("Changed")).to_string();
+    for (why, headers) in &refused {
+        let reply = rig
+            .send_body("PATCH", "/api/accounts/work", headers, &body)
+            .await;
+        assert_eq!(reply.status, 403, "describe with {why}");
+        assert_eq!(
+            rig.card(cookie, "work").await.unwrap()["description"],
+            "Inbound sales leads",
+            "{why}"
+        );
+    }
+    let reply = rig
+        .send_body("PATCH", "/api/accounts/work", &page, &body)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        rig.card(cookie, "work").await.unwrap()["description"],
+        "Changed"
+    );
+
+    let body = new_alias("first", RAVI_CHAT).to_string();
+    for (why, headers) in &refused {
+        let reply = rig
+            .send_body("POST", "/api/aliases/work", headers, &body)
+            .await;
+        assert_eq!(reply.status, 403, "add alias with {why}");
+        assert!(rig.aliases(cookie).await.is_empty(), "{why}");
+    }
+    let reply = rig
+        .send_body("POST", "/api/aliases/work", &page, &body)
+        .await;
+    assert_eq!(reply.status, 201, "{}", reply.body);
+
+    let body = serde_json::json!({ "alias": "second" }).to_string();
+    for (why, headers) in &refused {
+        let reply = rig
+            .send_body("PATCH", "/api/aliases/work/first", headers, &body)
+            .await;
+        assert_eq!(reply.status, 403, "rename alias with {why}");
+        assert_eq!(
+            alias_names(&rig.aliases(cookie).await),
+            ["work/first"],
+            "{why}"
+        );
+    }
+    let reply = rig
+        .send_body("PATCH", "/api/aliases/work/first", &page, &body)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+
+    for (why, headers) in &refused {
+        let reply = rig
+            .send_body("DELETE", "/api/aliases/work/second", headers, "")
+            .await;
+        assert_eq!(reply.status, 403, "remove alias with {why}");
+        assert_eq!(
+            alias_names(&rig.aliases(cookie).await),
+            ["work/second"],
+            "{why}"
+        );
+    }
+    let reply = rig
+        .send_body("DELETE", "/api/aliases/work/second", &page, "")
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(rig.aliases(cookie).await.is_empty());
+
+    // A refused rename never reaches Touch ID.
+    let body = new_label("sales").to_string();
+    for (why, headers) in &refused {
+        let reply = rig
+            .send_body("PATCH", "/api/accounts/work", headers, &body)
+            .await;
+        assert_eq!(reply.status, 403, "rename with {why}");
+        assert!(rig.card(cookie, "work").await.is_some(), "{why}");
+    }
+    assert_eq!(rig.auth.calls(), 0);
+    let reply = rig
+        .send_body("PATCH", "/api/accounts/work", &page, &body)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(rig.auth.calls(), 1);
+    assert!(rig.card(cookie, "sales").await.is_some());
+
+    // The picker and alias list are reads, but still need the cookie and
+    // refuse foreign pages.
+    for path in ["/api/chats?account=sales", "/api/aliases"] {
+        assert_eq!(
+            rig.send("GET", path, &[("Host", host)]).await.status,
+            403,
+            "{path}"
+        );
+        let foreign = rig
+            .send(
+                "GET",
+                path,
+                &[
+                    ("Host", host),
+                    ("Cookie", cookie),
+                    ("Origin", "http://evil.example"),
+                ],
+            )
+            .await;
+        assert_eq!(foreign.status, 403, "{path}");
+        assert_eq!(rig.get(path, cookie).await.status, 200, "{path}");
+    }
+}
+
 /// Labels the manual preview can link: one to add from the page, and the
 /// seeded unlinked one.
 const PREVIEW_LABELS: [&str; 2] = ["new", "spare"];
@@ -1526,14 +2239,33 @@ async fn manual_preview() {
     })
     .await;
     rig.factory.session(&label("work")).wait_attached().await;
+    // A few chats on `work`, so aliases can be added by hand.
+    let mut chats = vec![
+        message_in(RAVI_CHAT, "Ravi", false, "c1"),
+        message_in(GROUP_CHAT, "Ravi", true, "c2"),
+    ];
+    for (n, name) in ["Asha", "Bilal", "Chen", "Dana"].into_iter().enumerate() {
+        chats.push(message_in(
+            &format!("1555010{n:04}@s.whatsapp.net"),
+            name,
+            false,
+            &format!("c{}", n + 3),
+        ));
+    }
+    rig.factory
+        .session(&label("work"))
+        .deliver(chats)
+        .await
+        .unwrap();
     drive_manual_links(&rig);
+    println!("Touch ID is faked and allows. Renaming `work` stops the message every 5 seconds.");
     println!("http://{}/?token={}", rig.host(), rig.token);
     for n in 0..120 {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        rig.factory
-            .session(&label("work"))
-            .deliver(vec![hostile_message(&format!("m{n}"))])
-            .await
-            .unwrap();
+        // After a rename by hand `work` is gone, so a delivery can wait
+        // forever or fail. Neither should end the preview.
+        let work = rig.factory.session(&label("work"));
+        let deliver = work.deliver(vec![hostile_message(&format!("m{n}"))]);
+        let _ = tokio::time::timeout(Duration::from_secs(1), deliver).await;
     }
 }

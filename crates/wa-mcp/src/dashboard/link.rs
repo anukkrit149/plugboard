@@ -34,6 +34,15 @@ use wa_ipc::{AdminRequest, ErrorCode, IpcClient, IpcError, Role};
 /// The largest request body any dashboard route accepts.
 pub(super) const MAX_BODY: usize = 4096;
 
+/// What a label may be, for the page.
+pub(super) const LABEL_RULE: &str = "A label is up to 32 lowercase letters, digits, hyphens, or \
+     underscores, starting with a letter or digit.";
+
+/// What a description may be, for the page.
+pub(super) fn description_rule() -> String {
+    format!("A description is one line of at most {MAX_DESCRIPTION_CHARS} characters.")
+}
+
 /// How long the page has to open the pairing stream after asking to link.
 const TICKET_TTL: Duration = Duration::from_secs(60);
 
@@ -88,11 +97,11 @@ pub(super) struct Relink {
     mode: String,
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn bad_request(message: &str) -> Response {
+pub(super) fn bad_request(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, message)
 }
 
@@ -141,17 +150,22 @@ fn sentence(message: &str) -> String {
 /// owner are passed on; anything else gets a general one.
 fn refusal_text(e: &IpcError) -> String {
     match e.code {
-        ErrorCode::Invalid | ErrorCode::Unavailable => sentence(&e.message),
+        ErrorCode::Invalid
+        | ErrorCode::Unavailable
+        | ErrorCode::AuthDenied
+        | ErrorCode::UnknownAlias => sentence(&e.message),
         ErrorCode::NotFound => "There's no account with that label.".to_owned(),
         ErrorCode::DaemonUnavailable => "The Plugboard daemon isn't running.".to_owned(),
         _ => "The daemon couldn't do that. Try again.".to_owned(),
     }
 }
 
-fn refused(e: &IpcError) -> Response {
+/// The daemon's refusal as a page reply. A Touch ID denial is a 409, not a
+/// 403: the page reads 403 as "this page has expired".
+pub(super) fn refused(e: &IpcError) -> Response {
     let status = match e.code {
-        ErrorCode::Invalid => StatusCode::CONFLICT,
-        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::Invalid | ErrorCode::AuthDenied => StatusCode::CONFLICT,
+        ErrorCode::NotFound | ErrorCode::UnknownAlias => StatusCode::NOT_FOUND,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error(status, &refusal_text(e))
@@ -159,7 +173,10 @@ fn refused(e: &IpcError) -> Response {
 
 /// One owner request to the daemon. `Err` is the page's reply when the
 /// daemon can't be reached.
-async fn ask(shared: &Shared, request: AdminRequest) -> Result<Result<Value, IpcError>, Response> {
+pub(super) async fn ask(
+    shared: &Shared,
+    request: AdminRequest,
+) -> Result<Result<Value, IpcError>, Response> {
     let ask = async {
         let mut client = IpcClient::connect(&shared.socket, Role::Cli).await?;
         client.admin(request).await
@@ -195,20 +212,13 @@ pub(super) async fn add(
         return bad_request("Send a label and how to link, as JSON.");
     };
     let Ok(label) = AccountLabel::parse(body.label.trim()) else {
-        return bad_request(
-            "A label is up to 32 lowercase letters, digits, hyphens, or underscores, \
-             starting with a letter or digit.",
-        );
+        return bad_request(LABEL_RULE);
     };
     let description = match body.description.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(text) => match AccountDescription::parse(text) {
             Ok(description) => Some(description),
-            Err(_) => {
-                return bad_request(&format!(
-                    "A description is one line of at most {MAX_DESCRIPTION_CHARS} characters."
-                ));
-            }
+            Err(_) => return bad_request(&description_rule()),
         },
     };
     let Some(mode) = mode(&body.mode) else {

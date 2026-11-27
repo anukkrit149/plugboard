@@ -13,8 +13,10 @@
 //!    session cookie, then redirects to `/` so the token leaves the URL.
 //! 4. Everything else needs that cookie.
 //!
-//! Linking a number is the only thing the page can start. Only a POST, which
-//! must carry the page's `Origin`, can begin it; see [`link`].
+//! The page can link a number (see [`link`]), and edit descriptions, labels,
+//! and chat aliases (see [`edit`]). Every one of those changes is a POST,
+//! PATCH, or DELETE, so it must carry the page's `Origin`. Renaming an account
+//! asks for Touch ID on the Mac, as the terminal does.
 //!
 //! The gate also adds the security headers to every response it produces.
 //! Requests too malformed for the HTTP parser are answered by hyper itself
@@ -27,7 +29,7 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch, post};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
@@ -41,6 +43,7 @@ use tokio::sync::watch;
 use wa_ipc::{IpcClient, Role};
 
 mod api;
+mod edit;
 mod link;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -174,12 +177,20 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/app.css", get(app_css))
         .route("/api/daemon", get(daemon))
         .route("/api/accounts", get(api::accounts).post(link::add))
+        .route("/api/accounts/{label}", patch(edit::patch_account))
         .route("/api/accounts/{label}/phone", get(api::phone))
         .route(
             "/api/accounts/{label}/pairing",
             get(link::pairing).post(link::relink),
         )
         .route("/api/events", get(api::events))
+        .route("/api/chats", get(edit::chats))
+        .route("/api/aliases", get(edit::aliases))
+        .route("/api/aliases/{account}", post(edit::add_alias))
+        .route(
+            "/api/aliases/{account}/{alias}",
+            patch(edit::rename_alias).delete(edit::remove_alias),
+        )
         .fallback(not_found)
         .with_state(shared.clone())
         .layer(DefaultBodyLimit::max(link::MAX_BODY))
