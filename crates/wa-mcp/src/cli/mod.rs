@@ -1,6 +1,7 @@
 //! The `wa-mcp` command line.
 
 mod account;
+mod alias;
 mod connect;
 mod dashboard;
 mod doctor;
@@ -9,6 +10,7 @@ mod logging;
 mod outbox;
 mod status;
 
+pub use alias::{alias_name, parse_alias_target, render_alias_saved, render_aliases};
 pub use connect::{ConnectArgs, channel_command, connect_command, connect_warning, print_snippet};
 pub use dashboard::open_browser;
 pub use doctor::{Check, DoctorFacts, doctor_report};
@@ -111,6 +113,11 @@ enum Command {
     },
     /// Set an account's send mode (Touch ID).
     Mode { account: String, mode: ModeArg },
+    /// Name chats, so you and agents can use `account/alias` instead of a number.
+    Alias {
+        #[command(subcommand)]
+        command: AliasCommand,
+    },
     /// Manage chats agents may message without approval.
     Allowlist {
         #[command(subcommand)]
@@ -140,6 +147,33 @@ enum AccountCommand {
         /// Remove the description.
         #[arg(long, conflicts_with = "text")]
         clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AliasCommand {
+    /// Name a chat wa-mcp has already seen, for example `sales/lead-ravi <chat>`.
+    Add {
+        /// account/alias
+        target: String,
+        /// A phone number or chat ID from `wa-mcp chats`.
+        chat: String,
+    },
+    /// Rename an alias. It keeps pointing at the same chat.
+    Rename {
+        /// account/alias
+        target: String,
+        new_name: String,
+    },
+    /// Remove an alias. The chat and its send policy stay as they are.
+    Remove {
+        /// account/alias
+        target: String,
+    },
+    /// List aliases.
+    List {
+        #[arg(long)]
+        account: Option<String>,
     },
 }
 
@@ -203,7 +237,8 @@ fn labels(values: &[String]) -> anyhow::Result<Vec<AccountLabel>> {
 }
 
 fn chat(value: &str) -> anyhow::Result<ChatRef> {
-    ChatRef::parse(value).map_err(|_| anyhow::anyhow!("not a valid phone number or JID"))
+    ChatRef::parse(value)
+        .map_err(|_| anyhow::anyhow!("not a valid phone number, chat ID, or account/alias"))
 }
 
 fn chats(values: &[String]) -> anyhow::Result<Option<Vec<ChatRef>>> {
@@ -439,6 +474,54 @@ pub async fn run() -> anyhow::Result<()> {
             )
             .await?;
             println!("Updated the send mode for {account}.");
+            Ok(())
+        }
+        Command::Alias { command } => {
+            let paths = Paths::resolve()?;
+            match command {
+                AliasCommand::Add { target, chat: raw } => {
+                    let (account, alias) = parse_alias_target(&target)?;
+                    let chat = chat(&raw)?;
+                    if chat.is_alias() {
+                        bail!(
+                            "point the alias at a phone number or chat ID; `wa-mcp chats` lists them"
+                        );
+                    }
+                    let row = admin(
+                        &paths,
+                        AdminRequest::AliasAdd {
+                            account,
+                            alias,
+                            chat,
+                        },
+                    )
+                    .await?;
+                    println!("{}", render_alias_saved("Added", &row));
+                }
+                AliasCommand::Rename { target, new_name } => {
+                    let (account, alias) = parse_alias_target(&target)?;
+                    let row = admin(
+                        &paths,
+                        AdminRequest::AliasRename {
+                            account,
+                            alias,
+                            new_alias: alias_name(&new_name)?,
+                        },
+                    )
+                    .await?;
+                    println!("{}", render_alias_saved("Renamed to", &row));
+                }
+                AliasCommand::Remove { target } => {
+                    let (account, alias) = parse_alias_target(&target)?;
+                    admin(&paths, AdminRequest::AliasRemove { account, alias }).await?;
+                    println!("Removed {}.", sanitize(&target));
+                }
+                AliasCommand::List { account } => {
+                    let account = account.as_deref().map(label).transpose()?;
+                    let rows = admin(&paths, AdminRequest::AliasList { account }).await?;
+                    println!("{}", render_aliases(&rows));
+                }
+            }
             Ok(())
         }
         Command::Allowlist { command } => {

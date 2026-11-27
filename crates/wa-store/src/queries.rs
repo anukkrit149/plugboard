@@ -41,10 +41,13 @@ pub(crate) fn scope(g: &Grant, account: Option<&AccountLabel>) -> Result<String,
     serde_json::to_string(&accounts).map_err(|_| StoreError::InvalidState)
 }
 
-fn chat_jid(chat: &ChatRef) -> String {
+/// The JID a reference names. An owner-made alias must be resolved by the
+/// daemon first, so reaching here with one is refused rather than guessed.
+pub(crate) fn chat_jid(chat: &ChatRef) -> Result<String, StoreError> {
     match chat {
-        ChatRef::Phone(digits) => format!("{digits}@s.whatsapp.net"),
-        ChatRef::Jid(jid) => jid.clone(),
+        ChatRef::Phone(digits) => Ok(format!("{digits}@s.whatsapp.net")),
+        ChatRef::Jid(jid) => Ok(jid.clone()),
+        ChatRef::Alias { .. } => Err(StoreError::InvalidState),
     }
 }
 
@@ -119,7 +122,7 @@ fn contact_name(conn: &Connection, account: &str, jid: &str) -> Result<Option<St
         .optional()?)
 }
 
-fn chat_name(
+pub(crate) fn chat_name(
     conn: &Connection,
     account: &str,
     canonical: &str,
@@ -197,7 +200,7 @@ impl Store {
         account: &AccountLabel,
         chat: &ChatRef,
     ) -> Result<(String, bool), StoreError> {
-        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat))?;
+        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat)?)?;
         let exists: bool = self
             .conn
             .prepare_cached(
@@ -217,7 +220,7 @@ impl Store {
         message_id: &str,
     ) -> Result<(i64, MediaMeta), StoreError> {
         scope(g, Some(account))?;
-        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat))?;
+        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat)?)?;
         let row: Option<MediaRow> = self
             .conn
             .prepare_cached(
@@ -342,7 +345,7 @@ impl Store {
     ) -> Result<Page<MessageView>, StoreError> {
         scope(g, Some(account))?;
         let limit = clamp_limit(limit);
-        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat))?;
+        let canonical = canonical_person(&self.conn, account.as_str(), &chat_jid(chat)?)?;
         let (before_ts, before_id) = match cursor {
             None => (i64::MAX, i64::MAX),
             Some(c) => parse_message_cursor(c)?,
@@ -399,7 +402,7 @@ impl Store {
                 g.accounts
                     .iter()
                     .filter(|a| account.is_none_or(|only| only == *a))
-                    .map(|a| canonical_person(&self.conn, a.as_str(), &chat_jid(c)))
+                    .map(|a| canonical_person(&self.conn, a.as_str(), &chat_jid(c)?))
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
@@ -443,7 +446,7 @@ impl Store {
         contact: &ChatRef,
     ) -> Result<Option<ChatView>, StoreError> {
         scope(g, Some(account))?;
-        let jid = chat_jid(contact);
+        let jid = chat_jid(contact)?;
         let canonical = canonical_person(&self.conn, account.as_str(), &jid)?;
         let display_name = contact_name(&self.conn, account.as_str(), &canonical)?;
         let chat: Option<(bool, Option<i64>)> = self

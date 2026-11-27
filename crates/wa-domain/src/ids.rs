@@ -16,6 +16,8 @@ pub enum DomainError {
     ChannelFilterRequired,
     #[error("invalid account description")]
     InvalidDescription,
+    #[error("invalid chat alias")]
+    InvalidAlias,
 }
 
 /// Account label matching `^[a-z0-9][a-z0-9_-]{0,31}$`.
@@ -107,16 +109,75 @@ impl From<AccountDescription> for String {
     }
 }
 
+/// The longest chat alias, in characters.
+pub const MAX_ALIAS_CHARS: usize = 32;
+
+/// An owner-chosen name for a chat, such as `lead-ravi`: lowercase letters,
+/// digits, and hyphens, 1 to 32 characters, starting with a letter. The
+/// leading letter keeps it apart from phone numbers, and the missing `@`
+/// keeps it apart from JIDs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
+pub struct ChatAlias(String);
+
+impl ChatAlias {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        let mut chars = raw.chars();
+        let first_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase());
+        let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if first_ok && rest_ok && raw.len() <= MAX_ALIAS_CHARS {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(DomainError::InvalidAlias)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ChatAlias {
+    type Error = DomainError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<ChatAlias> for String {
+    fn from(value: ChatAlias) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for ChatAlias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 const PHONE_JID_SUFFIX: &str = "@s.whatsapp.net";
 
-/// A reference to a chat or person: a normalized phone number (digits only) or a raw JID.
-/// Serializes as a plain string. `Debug` never prints the value.
+/// A reference to a chat or person: a normalized phone number (digits only), a
+/// raw JID, or an owner-made alias. Serializes as a plain string. `Debug` never
+/// prints the value.
+///
+/// Parsing: a value with `@` is a JID, a value of digits (optionally with `+`,
+/// spaces, `-`, and brackets) is a phone number, and anything matching the
+/// alias pattern is an alias, optionally written `account/alias`. Only the
+/// daemon turns an alias into a chat, after it has checked the grant.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 #[schemars(with = "String")]
 pub enum ChatRef {
     Phone(String),
     Jid(String),
+    Alias {
+        /// Set when written `account/alias`.
+        account: Option<AccountLabel>,
+        alias: ChatAlias,
+    },
 }
 
 impl ChatRef {
@@ -138,13 +199,21 @@ impl ChatRef {
             .filter(|c| !matches!(c, '+' | ' ' | '-' | '(' | ')'))
             .collect();
         if is_digits(&digits) {
-            Ok(Self::Phone(digits))
-        } else {
-            Err(DomainError::InvalidChatRef)
+            return Ok(Self::Phone(digits));
         }
+        let (account, alias) = match raw.split_once('/') {
+            Some((account, alias)) => (
+                Some(AccountLabel::parse(account).map_err(|_| DomainError::InvalidChatRef)?),
+                alias,
+            ),
+            None => (None, raw),
+        };
+        let alias = ChatAlias::parse(alias).map_err(|_| DomainError::InvalidChatRef)?;
+        Ok(Self::Alias { account, alias })
     }
 
-    /// True when `alias` (a bare number or a JID) names this reference.
+    /// True when `alias` (a bare number or a JID) names this reference. An
+    /// owner-made alias never matches: it must be resolved to a chat first.
     pub fn matches_alias(&self, alias: &str) -> bool {
         match self {
             Self::Jid(jid) => jid == alias,
@@ -154,7 +223,12 @@ impl ChatRef {
                         .strip_suffix(PHONE_JID_SUFFIX)
                         .is_some_and(|user| user == number)
             }
+            Self::Alias { .. } => false,
         }
+    }
+
+    pub fn is_alias(&self) -> bool {
+        matches!(self, Self::Alias { .. })
     }
 }
 
@@ -173,6 +247,14 @@ impl From<ChatRef> for String {
     fn from(value: ChatRef) -> Self {
         match value {
             ChatRef::Phone(s) | ChatRef::Jid(s) => s,
+            ChatRef::Alias {
+                account: Some(account),
+                alias,
+            } => format!("{account}/{alias}"),
+            ChatRef::Alias {
+                account: None,
+                alias,
+            } => alias.into(),
         }
     }
 }
@@ -182,6 +264,7 @@ impl fmt::Debug for ChatRef {
         match self {
             Self::Phone(_) => f.write_str("ChatRef::Phone(<redacted>)"),
             Self::Jid(_) => f.write_str("ChatRef::Jid(<redacted>)"),
+            Self::Alias { .. } => f.write_str("ChatRef::Alias(<redacted>)"),
         }
     }
 }

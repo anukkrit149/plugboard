@@ -5,6 +5,7 @@
 //! `Debug` output, or logs.
 
 mod accounts;
+mod aliases;
 mod audit;
 mod deletion;
 mod grants;
@@ -19,6 +20,7 @@ mod schema;
 mod subscriptions;
 
 pub use accounts::{AccountChange, AccountCounts, AccountRow};
+pub use aliases::ChatAliasRow;
 pub use audit::AuditEntry;
 pub use deletion::SweepReport;
 pub use handle::StoreHandle;
@@ -44,6 +46,14 @@ pub enum StoreError {
     NotFound,
     #[error("invalid state")]
     InvalidState,
+    #[error("that alias is already in use on this account")]
+    AliasTaken,
+    #[error("that chat already has an alias on this account")]
+    ChatAlreadyAliased,
+    #[error("only chats wa-mcp has already seen can have an alias")]
+    ChatNotSeen,
+    #[error("no alias with that name on this account")]
+    UnknownAlias,
     #[error("sqlite error: {0}")]
     Sqlite(String),
     #[error("io error: {0}")]

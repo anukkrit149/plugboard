@@ -3,7 +3,10 @@ use rusqlite::types::ValueRef;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use wa_domain::{AccountDescription, AccountLabel, AccountStatus, ChatRef, SendMode, Seq};
+use wa_domain::{
+    AccountDescription, AccountLabel, AccountStatus, ChatAlias, ChatRef, IncomingMessage,
+    MessageKind, Origin, SendMode, Seq, SessionInput,
+};
 use wa_store::{AuditEntry, Paths, Store, StoreError, StoreHandle};
 
 fn plain_sha256(value: &str) -> String {
@@ -288,6 +291,8 @@ fn every_spec_table_exists_and_migrations_are_idempotent() {
         "audit_log",
         // 002: index for per-account counts
         "messages_account_ts",
+        // 004: chat aliases
+        "chat_aliases",
     ] {
         let n: i64 = conn
             .query_row(
@@ -301,7 +306,7 @@ fn every_spec_table_exists_and_migrations_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -314,7 +319,8 @@ fn a_version_one_database_upgrades_in_place() {
     Connection::open(&paths.app_db)
         .unwrap()
         .execute_batch(
-            "DROP INDEX messages_account_ts;
+            "DROP TABLE chat_aliases;
+             DROP INDEX messages_account_ts;
              ALTER TABLE accounts DROP COLUMN description;
              PRAGMA user_version = 1;",
         )
@@ -331,7 +337,7 @@ fn a_version_one_database_upgrades_in_place() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!((index, version), (1, 3));
+    assert_eq!((index, version), (1, 4));
 }
 
 #[test]
@@ -346,7 +352,11 @@ fn a_version_two_database_keeps_its_accounts_and_gains_descriptions() {
     // Roll back to what a v2 build left behind.
     Connection::open(&paths.app_db)
         .unwrap()
-        .execute_batch("ALTER TABLE accounts DROP COLUMN description; PRAGMA user_version = 2;")
+        .execute_batch(
+            "DROP TABLE chat_aliases;
+             ALTER TABLE accounts DROP COLUMN description;
+             PRAGMA user_version = 2;",
+        )
         .unwrap();
 
     let mut store = Store::open(&paths.app_db).unwrap();
@@ -359,6 +369,119 @@ fn a_version_two_database_keeps_its_accounts_and_gains_descriptions() {
     assert_eq!(
         store.list_accounts().unwrap()[0].description.as_deref(),
         Some("Sales line")
+    );
+}
+
+fn seen_chat(account: &AccountLabel, chat: &str, id: &str) -> SessionInput {
+    SessionInput::Message(IncomingMessage {
+        account: account.clone(),
+        chat: chat.to_owned(),
+        chat_alt: None,
+        sender: chat.to_owned(),
+        sender_alt: None,
+        id: id.to_owned(),
+        ts_ms: 1,
+        from_me: false,
+        is_group: false,
+        display_name: None,
+        kind: MessageKind::Text,
+        text: Some("hello".to_owned()),
+        quoted_id: None,
+        media: None,
+        origin: Origin::History,
+        ephemeral_secs: None,
+    })
+}
+
+#[test]
+fn a_version_three_database_keeps_its_data_and_gains_chat_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path().join("home"));
+    paths.ensure().unwrap();
+    let work = AccountLabel::parse("work").unwrap();
+    let mut store = Store::open(&paths.app_db).unwrap();
+    store.add_account(&work, Some("15551234567")).unwrap();
+    let note = AccountDescription::parse("Sales line").unwrap();
+    store.set_account_description(&work, Some(&note)).unwrap();
+    store
+        .ingest_batch(&[seen_chat(&work, "15550001111@s.whatsapp.net", "m1")], 1)
+        .unwrap();
+    store.allowlist_add(&work, &chat("15550001111")).unwrap();
+    drop(store);
+    // Roll back to what a v3 build left behind.
+    Connection::open(&paths.app_db)
+        .unwrap()
+        .execute_batch("DROP TABLE chat_aliases; PRAGMA user_version = 3;")
+        .unwrap();
+
+    let mut store = Store::open(&paths.app_db).unwrap();
+    let rows = store.list_accounts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phone.as_deref(), Some("15551234567"));
+    assert_eq!(rows[0].description.as_deref(), Some("Sales line"));
+    assert!(
+        store
+            .is_allowlisted(&work, "15550001111@s.whatsapp.net")
+            .unwrap()
+    );
+    assert!(store.list_chat_aliases(None).unwrap().is_empty());
+    let lead = ChatAlias::parse("lead").unwrap();
+    let row = store
+        .add_chat_alias(&work, &lead, &chat("15550001111"), 5)
+        .unwrap();
+    assert_eq!(row.chat, "15550001111@s.whatsapp.net");
+    assert_eq!(
+        store.resolve_chat_alias(&work, &lead).unwrap().as_deref(),
+        Some("15550001111@s.whatsapp.net")
+    );
+    let version: i64 = Connection::open(&paths.app_db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+}
+
+#[test]
+fn a_merge_keeps_one_alias_when_both_sides_had_one() {
+    let (_dir, mut store) = store_with(&["work"]);
+    let phone = "15557654321@s.whatsapp.net";
+    let lid = "99887766554433@lid";
+    store
+        .ingest_batch(
+            &[seen_chat(&work(), phone, "p"), seen_chat(&work(), lid, "l")],
+            1,
+        )
+        .unwrap();
+    for (alias, target) in [("by-number", phone), ("by-lid", lid)] {
+        store
+            .add_chat_alias(&work(), &ChatAlias::parse(alias).unwrap(), &chat(target), 1)
+            .unwrap();
+    }
+    store.learn_identity(&work(), phone, lid).unwrap();
+    let left: Vec<(String, String)> = store
+        .list_chat_aliases(Some(&work()))
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.alias.as_str().to_owned(), row.chat))
+        .collect();
+    assert_eq!(left, [("by-number".to_owned(), phone.to_owned())]);
+}
+
+#[test]
+fn unresolved_aliases_never_reach_the_allowlist_or_queries() {
+    let (_dir, mut store) = store_with(&["work"]);
+    let alias = chat("work/lead");
+    assert_eq!(
+        store.allowlist_add(&work(), &alias),
+        Err(StoreError::InvalidState)
+    );
+    assert_eq!(
+        store.allowlist_remove(&work(), &alias),
+        Err(StoreError::InvalidState)
+    );
+    assert_eq!(
+        store.resolve_chat(&work(), &alias),
+        Err(StoreError::InvalidState)
     );
 }
 

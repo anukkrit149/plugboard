@@ -71,6 +71,7 @@ pub fn connect_warning(paths: &Paths) -> String {
          Bash(wa-mcp dashboard)\n  \
          Bash(wa-mcp dashboard *)\n  \
          Bash(wa-mcp allowlist *)\n  \
+         Bash(wa-mcp alias *)\n  \
          Bash(wa-mcp mode *)\n  \
          Bash(wa-mcp connect *)\n  \
          Bash(wa-mcp logout *)"

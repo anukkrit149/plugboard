@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fmt;
 use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode, Seq};
 
-pub const IPC_VERSION: u32 = 3;
+pub const IPC_VERSION: u32 = 4;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "role")]
@@ -55,6 +55,8 @@ pub enum ErrorCode {
     TooLarge,
     DaemonUnavailable,
     Internal,
+    /// A chat alias that doesn't exist on an account the caller may use.
+    UnknownAlias,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -191,6 +193,27 @@ pub enum AdminRequest {
     SetDescription {
         label: AccountLabel,
         description: Option<String>,
+    },
+    /// Names a chat wa-mcp has already seen. No Touch ID: an alias never
+    /// changes who can be messaged. The alias is raw text, so the daemon can
+    /// refuse bad input with a clear error.
+    AliasAdd {
+        account: AccountLabel,
+        alias: String,
+        chat: ChatRef,
+    },
+    /// Renames an alias. It keeps pointing at the same chat.
+    AliasRename {
+        account: AccountLabel,
+        alias: String,
+        new_alias: String,
+    },
+    AliasRemove {
+        account: AccountLabel,
+        alias: String,
+    },
+    AliasList {
+        account: Option<AccountLabel>,
     },
     /// Per-account status, linked number, and counts. Never message content.
     Status,
