@@ -289,15 +289,22 @@ fn an_interrupted_takeover_finishes_on_the_next_run() {
     let old = old_install();
     let runner = RecordingRunner::default();
     runner.set_loaded(&old.env.service_for(LEGACY_AGENT_LABEL));
-    // Every Claude Code command fails the first time, so nothing is removed.
-    runner.fail_calls_with("claude");
+    // `claude` can't be run the first time, so nothing is removed.
+    runner.without_program("claude");
     let lines = install_with(&runner, &old.env, &old.config).unwrap();
-    assert!(lines.join("\n").contains("Could not update these projects"));
+    let text = lines.join("\n");
+    assert!(text.contains("Run `plugboard install` again once `claude` works"));
+    assert!(
+        !text.contains("plugboard disconnect"),
+        "no token needs replacing"
+    );
     assert!(old.env.paths.app_db.exists());
+    // The next run finds the registrations by the old binary's path.
+    assert!(old.env.legacy_binary().exists());
 
-    // The registration still names the old binary, so the next run fixes it.
     let again = RecordingRunner::default();
     install_with(&again, &old.env, &old.config).unwrap();
+    assert!(!old.env.legacy_binary().exists());
     let adds: Vec<_> = claude_calls(&again)
         .into_iter()
         .filter(|c| c[2] == "add")
@@ -431,4 +438,83 @@ fn an_override_data_root_is_not_moved() {
     // The agent and binary are still taken over.
     assert!(!env.legacy_plist_path().exists());
     assert!(!env.legacy_binary().exists());
+}
+
+#[test]
+fn a_plain_reinstall_never_opens_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let exe = dir.path().join("built-plugboard");
+    std::fs::write(&exe, b"new binary").unwrap();
+    let env = InstallEnv {
+        home: home.clone(),
+        uid: 501,
+        exe,
+        paths: Paths::for_home(&home).without_system_hooks(),
+    };
+    env.paths.ensure().unwrap();
+    // Not a database: opening it would fail the install.
+    std::fs::write(&env.paths.app_db, b"not sqlite").unwrap();
+    let runner = RecordingRunner::default();
+    runner.set_loaded(&env.service_for(AGENT_LABEL));
+    let lines = install_with(&runner, &env, &home.join(".claude.json")).unwrap();
+    assert!(lines.join("\n").contains("No project has access yet"));
+    assert_eq!(std::fs::read(&env.paths.app_db).unwrap(), b"not sqlite");
+    assert!(claude_calls(&runner).is_empty());
+}
+
+#[test]
+fn an_empty_old_folder_next_to_real_data_is_removed_not_refused() {
+    let old = old_install();
+    let runner = RecordingRunner::default();
+    install_with(&runner, &old.env, &old.config).unwrap();
+    apply_registrations(&old);
+    // A leftover wa-mcp binary recreates its empty layout.
+    let stale = old
+        .env
+        .home
+        .join("Library/Application Support/wa-mcp.noindex");
+    for sub in ["run", "accounts"] {
+        private_dir(&stale.join(sub));
+    }
+
+    let again = RecordingRunner::default();
+    install_with(&again, &old.env, &old.config).unwrap();
+    assert!(!stale.exists());
+    assert!(
+        Store::open(&old.env.paths.app_db)
+            .unwrap()
+            .resolve_grant(&old.token)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn registrations_are_found_by_claude_code_folder_not_by_grant_path() {
+    let old = old_install();
+    // Claude Code keyed the registration under a subfolder of the project the
+    // grant names, for example after connecting from there.
+    let sub = old.project.join("app");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&old.config).unwrap()).unwrap();
+    let key = old.project.display().to_string();
+    let servers = config["projects"][key.as_str()].take();
+    config["projects"]
+        .as_object_mut()
+        .unwrap()
+        .remove(key.as_str());
+    config["projects"][sub.display().to_string().as_str()] = servers;
+    std::fs::write(&old.config, serde_json::to_string(&config).unwrap()).unwrap();
+
+    let runner = RecordingRunner::default();
+    let lines = install_with(&runner, &old.env, &old.config).unwrap();
+
+    let adds: Vec<_> = claude_calls(&runner)
+        .into_iter()
+        .filter(|c| c[2] == "add")
+        .collect();
+    assert_eq!(adds.len(), 2);
+    assert!(lines.join("\n").contains(&sub.display().to_string()));
 }

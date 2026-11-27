@@ -57,6 +57,7 @@ pub struct RecordingRunner {
     calls: Mutex<Vec<Vec<String>>>,
     loaded: Mutex<HashSet<String>>,
     failing: Mutex<Vec<String>>,
+    missing: Mutex<Vec<String>>,
 }
 
 impl RecordingRunner {
@@ -76,6 +77,14 @@ impl RecordingRunner {
         self.loaded.lock().expect("loaded lock").contains(service)
     }
 
+    /// Makes every later run of `program` fail as if it wasn't installed.
+    pub fn without_program(&self, program: &str) {
+        self.missing
+            .lock()
+            .expect("missing lock")
+            .push(program.to_owned());
+    }
+
     /// Makes every later call that has this argument report failure.
     pub fn fail_calls_with(&self, arg: &str) {
         self.failing
@@ -87,6 +96,15 @@ impl RecordingRunner {
 
 impl Runner for RecordingRunner {
     fn run(&self, program: &str, args: &[String], _cwd: Option<&Path>) -> io::Result<RunOutput> {
+        if self
+            .missing
+            .lock()
+            .expect("missing lock")
+            .iter()
+            .any(|p| p == program)
+        {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "not installed"));
+        }
         let mut call = vec![program.to_owned()];
         call.extend_from_slice(args);
         let failing = self.failing.lock().expect("failing lock");

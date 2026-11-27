@@ -25,11 +25,14 @@ pub fn claude_config_path(home: &Path) -> PathBuf {
 pub(super) struct Takeover {
     found_legacy: bool,
     moved_root: bool,
+    /// Projects with an active grant, read only during a takeover.
+    connected: Vec<String>,
 }
 
 impl Takeover {
     /// Runs before the new layout is created: refuses on conflicting data,
-    /// stops the old agent, then moves the folders.
+    /// stops the old agent, then moves the folders. Opens the database only
+    /// when it found an old install, while no daemon is running.
     pub(super) fn begin(runner: &dyn Runner, env: &InstallEnv) -> anyhow::Result<Self> {
         let moves = planned_moves(env)?;
         let old_service = env.service_for(LEGACY_AGENT_LABEL);
@@ -37,6 +40,13 @@ impl Takeover {
         let agent_loaded = service_loaded(runner, &old_service);
         let found_legacy =
             agent_loaded || !moves.is_empty() || old_plist.exists() || env.legacy_binary().exists();
+        if !found_legacy {
+            return Ok(Self {
+                found_legacy,
+                moved_root: false,
+                connected: Vec::new(),
+            });
+        }
         if agent_loaded {
             runner.run(
                 "launchctl",
@@ -56,10 +66,16 @@ impl Takeover {
         for (from, to) in &moves {
             move_folder(from, to)?;
         }
-        relocate_media(env)?;
+        let mut connected = Vec::new();
+        if env.paths.app_db.exists() {
+            let mut store = Store::open(&env.paths.app_db)?;
+            relocate_media(env, &mut store)?;
+            connected = store.active_projects()?;
+        }
         Ok(Self {
             found_legacy,
             moved_root,
+            connected,
         })
     }
 
@@ -78,38 +94,59 @@ impl Takeover {
         if self.moved_root {
             lines.push(format!("Moved your data to {}.", env.paths.root.display()));
         }
-        let projects = reregister(runner, env, claude_config)?;
-        if !projects.updated.is_empty() {
-            lines.push(
-                "These projects now run plugboard with their existing access. \
-                 Restart Claude Code in each:"
-                    .to_owned(),
-            );
-            lines.extend(projects.updated.iter().map(|p| format!("  {p}")));
-        }
-        if !projects.failed.is_empty() {
-            lines.push(
-                "Could not update these projects. In each, run `plugboard disconnect`, \
-                 then `plugboard connect --accounts <labels>`:"
-                    .to_owned(),
-            );
-            lines.extend(projects.failed.iter().map(|p| format!("  {p}")));
-        }
-        if self.found_legacy && !projects.unregistered.is_empty() {
-            lines.push(format!(
-                "These connected projects aren't registered with Claude Code. If another \
-                 MCP client uses one, change its command to {}:",
+        let regs = reregister(runner, env, claude_config)?;
+        let mut list = |heading: String, projects: &[String]| {
+            if !projects.is_empty() {
+                lines.push(heading);
+                lines.extend(projects.iter().map(|p| format!("  {p}")));
+            }
+        };
+        list(
+            "These projects now run plugboard with their existing access. \
+             Restart Claude Code in each:"
+                .to_owned(),
+            &regs.updated,
+        );
+        list(
+            "Claude Code couldn't be run, so these projects still use the old command. \
+             Run `plugboard install` again once `claude` works:"
+                .to_owned(),
+            &regs.pending,
+        );
+        list(
+            "Could not update these projects. In each, run `plugboard disconnect`, \
+             then `plugboard connect --accounts <labels>`:"
+                .to_owned(),
+            &regs.failed,
+        );
+        let unfound: Vec<String> = self
+            .connected
+            .into_iter()
+            .filter(|project| !regs.registered.contains(project))
+            .collect();
+        list(
+            format!(
+                "No Claude Code registration was found for these connected projects. If \
+                 another MCP client uses one, change its command to {}:",
                 env.binary().display()
-            ));
-            lines.extend(projects.unregistered.iter().map(|p| format!("  {p}")));
-        }
-        if let Some(note) = projects.unreadable {
-            lines.push(note);
+            ),
+            &unfound,
+        );
+        if let Some(note) = &regs.unreadable {
+            lines.push(note.clone());
         }
         let old_binary = env.legacy_binary();
         if old_binary.exists() && old_binary != env.exe {
-            remove_if_present(&old_binary)?;
-            lines.push(format!("Removed the old {} command.", old_binary.display()));
+            // A rerun needs registrations that still name it to find them.
+            if regs.pending.is_empty() && regs.unreadable.is_none() {
+                remove_if_present(&old_binary)?;
+                lines.push(format!("Removed the old {} command.", old_binary.display()));
+            } else {
+                lines.push(format!(
+                    "Kept {} until every project is updated.",
+                    old_binary.display()
+                ));
+            }
         }
         if self.found_legacy {
             lines.push(
@@ -130,8 +167,8 @@ impl Takeover {
     }
 }
 
-/// The old folders that still exist, each with its new place. Refuses before
-/// anything changes if both an old folder and its new place hold files.
+/// The old folders that hold files, each with its new place. Refuses before
+/// anything moves if both an old folder and its new place hold files.
 fn planned_moves(env: &InstallEnv) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     let mut moves = Vec::new();
     for (from, to) in env.paths.legacy_moves(&env.home) {
@@ -145,6 +182,12 @@ fn planned_moves(env: &InstallEnv) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
                 from.display()
             ),
             Ok(_) => {}
+        }
+        // An old layout with no files, for example recreated by a leftover
+        // wa-mcp binary, has nothing to keep.
+        if !holds_files(&from)? {
+            remove_empty_tree(&from)?;
+            continue;
         }
         if holds_files(&to)? {
             bail!(
@@ -173,7 +216,7 @@ fn move_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
 
 /// The database records media by absolute path. Without this, the new daemon
 /// would see the moved files as untracked and delete them.
-fn relocate_media(env: &InstallEnv) -> anyhow::Result<()> {
+fn relocate_media(env: &InstallEnv, store: &mut Store) -> anyhow::Result<()> {
     let Some(new_cache) = env.paths.media_root.parent() else {
         return Ok(());
     };
@@ -183,10 +226,9 @@ fn relocate_media(env: &InstallEnv) -> anyhow::Result<()> {
         .into_iter()
         .find(|(_, to)| to == new_cache)
         .map(|(from, _)| from);
-    let (Some(old_cache), true) = (old_cache, env.paths.app_db.exists()) else {
-        return Ok(());
-    };
-    Store::open(&env.paths.app_db)?.relocate_media(&old_cache, new_cache)?;
+    if let Some(old_cache) = old_cache {
+        store.relocate_media(&old_cache, new_cache)?;
+    }
     Ok(())
 }
 
@@ -223,28 +265,32 @@ fn remove_empty_tree(path: &Path) -> anyhow::Result<()> {
 #[derive(Default)]
 struct Registrations {
     updated: Vec<String>,
+    /// `claude` couldn't be run, so nothing was removed and a rerun retries.
+    pending: Vec<String>,
     failed: Vec<String>,
-    unregistered: Vec<String>,
+    /// Every project with a whatsapp server registered, whatever its command.
+    registered: std::collections::HashSet<String>,
     unreadable: Option<String>,
 }
 
-/// Re-registers every server that still runs the old binary, keeping its
-/// token and arguments. The store only has token hashes, so Claude Code's
-/// settings are the one place the token can come from. Tokens are never
-/// printed.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Outcome {
+    Updated,
+    Failed,
+    Pending,
+}
+
+/// Re-registers every whatsapp server in Claude Code's settings that still
+/// runs the old binary, keeping its token and arguments. The store only has
+/// token hashes, so those settings are the one place the token can come from.
+/// Each project's own settings key is its folder, so no path has to match the
+/// store's. Tokens are never printed.
 fn reregister(
     runner: &dyn Runner,
     env: &InstallEnv,
     claude_config: &Path,
 ) -> anyhow::Result<Registrations> {
     let mut result = Registrations::default();
-    if !env.paths.app_db.exists() {
-        return Ok(result);
-    }
-    let projects = Store::open(&env.paths.app_db)?.active_projects()?;
-    if projects.is_empty() {
-        return Ok(result);
-    }
     let config = match std::fs::read_to_string(claude_config) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(config) => config,
@@ -257,47 +303,47 @@ fn reregister(
                 return Ok(result);
             }
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(result),
         Err(e) => return Err(e).context("cannot read Claude Code's settings"),
+    };
+    let Some(projects) = config["projects"].as_object() else {
+        return Ok(result);
     };
     let old_binary = env.legacy_binary().display().to_string();
     let new_binary = env.binary().display().to_string();
-    for project in projects {
-        let servers = &config["projects"][project.as_str()]["mcpServers"];
-        let cwd = Path::new(&project);
-        let mut registered = false;
-        let mut touched = false;
-        let mut ok = true;
+    for (project, settings) in projects {
+        let cwd = Path::new(project);
+        let mut outcome = None;
         for server in [MAIN_SERVER, CHANNEL_SERVER] {
-            let entry = &servers[server];
+            let entry = &settings["mcpServers"][server];
             if entry.is_null() {
                 continue;
             }
-            registered = true;
-            if entry["command"].as_str() != Some(old_binary.as_str()) {
+            result.registered.insert(project.clone());
+            // A folder that's gone never starts the server, so leave it.
+            if entry["command"].as_str() != Some(old_binary.as_str()) || !cwd.is_dir() {
                 continue;
             }
-            touched = true;
-            let Some(add) = add_command(server, entry, &new_binary) else {
-                ok = false;
-                continue;
+            let this = match add_command(server, entry, &new_binary) {
+                None => Outcome::Failed,
+                Some(add) => {
+                    let remove = ["mcp", "remove", "--scope", "local", server].map(str::to_owned);
+                    match runner.run("claude", &remove, Some(cwd)) {
+                        Err(_) => Outcome::Pending,
+                        Ok(_) => match runner.run("claude", &add, Some(cwd)) {
+                            Ok(output) if output.success => Outcome::Updated,
+                            _ => Outcome::Failed,
+                        },
+                    }
+                }
             };
-            if !cwd.is_dir() {
-                ok = false;
-                continue;
-            }
-            let remove = ["mcp", "remove", "--scope", "local", server].map(str::to_owned);
-            let removed = runner.run("claude", &remove, Some(cwd));
-            let added = removed.and_then(|_| runner.run("claude", &add, Some(cwd)));
-            if !added.is_ok_and(|output| output.success) {
-                ok = false;
-            }
+            outcome = outcome.max(Some(this));
         }
-        match (registered, touched, ok) {
-            (false, _, _) => result.unregistered.push(project),
-            (true, true, true) => result.updated.push(project),
-            (true, true, false) => result.failed.push(project),
-            (true, false, _) => {}
+        match outcome {
+            Some(Outcome::Updated) => result.updated.push(project.clone()),
+            Some(Outcome::Failed) => result.failed.push(project.clone()),
+            Some(Outcome::Pending) => result.pending.push(project.clone()),
+            None => {}
         }
     }
     Ok(result)
