@@ -269,12 +269,17 @@ pub fn install_with(
     // The old daemon must be stopped and its data moved before `ensure`
     // creates an empty layout in the new place.
     let takeover = migrate::Takeover::begin(runner, env)?;
+    let plist_path = env.plist_path();
+    let loaded = is_loaded(runner, env);
+    // Looked at before this run writes either file. A reinstall, an upgrade,
+    // or a takeover has seen the notice already.
+    let first_install =
+        !takeover.found_legacy() && !loaded && !env.binary().exists() && !plist_path.exists();
     copy_binary(env)?;
     env.paths.ensure()?;
-    let plist_path = env.plist_path();
     std::fs::create_dir_all(plist_path.parent().context("invalid plist path")?)?;
     std::fs::write(&plist_path, plist(env)).context("cannot write the launchd agent")?;
-    let args = if is_loaded(runner, env) {
+    let args = if loaded {
         vec!["kickstart".to_owned(), "-k".to_owned(), env.service()]
     } else {
         vec![
@@ -288,9 +293,29 @@ pub fn install_with(
         bail!("launchd could not start the daemon");
     }
     let mut lines = vec![format!("Installed {}", env.binary().display())];
+    if first_install {
+        lines.push(String::new());
+        lines.extend(KNOWN_LIMITS.iter().map(|line| (*line).to_owned()));
+        lines.push(String::new());
+    }
+    // Last, so the next steps end the output.
     lines.extend(takeover.finish(runner, env, claude_config)?);
     Ok(lines)
 }
+
+/// Shown once, on the first install. The README's "Known limits" has the rest.
+pub const KNOWN_LIMITS: &[&str] = &[
+    "Before you link a number, know the limits:",
+    "  - Unofficial client. Plugboard uses an unofficial WhatsApp library, and a \
+     WhatsApp change can break it.",
+    "  - Ban risk. WhatsApp can ban any number used with it. Use a spare number \
+     you can afford to lose.",
+    "  - macOS only for now.",
+    "  - Shell access is outside the boundary. An agent that can run any shell \
+     command as you can read your messages directly. Add the deny rules that \
+     `plugboard connect` prints.",
+    "See \"Known limits\" and \"Security\" in the README for more.",
+];
 
 /// Removes the agent and known registrations. Data stays unless `purge` is set.
 pub fn uninstall(

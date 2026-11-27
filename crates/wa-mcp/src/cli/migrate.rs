@@ -79,6 +79,11 @@ impl Takeover {
         })
     }
 
+    /// True if an install from before the rename was found.
+    pub(super) fn found_legacy(&self) -> bool {
+        self.found_legacy
+    }
+
     /// Runs after the new agent started: fixes registrations, removes the old
     /// binary, and says what changed.
     pub(super) fn finish(

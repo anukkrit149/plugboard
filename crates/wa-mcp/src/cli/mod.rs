@@ -16,8 +16,8 @@ pub use connect::{ConnectArgs, channel_command, connect_command, connect_warning
 pub use dashboard::open_browser;
 pub use doctor::{Check, DoctorFacts, doctor_report};
 pub use install::{
-    AGENT_LABEL, InstallEnv, LEGACY_AGENT_LABEL, RecordingRunner, RunOutput, Runner, SystemRunner,
-    install, install_with, plist, uninstall,
+    AGENT_LABEL, InstallEnv, KNOWN_LIMITS, LEGACY_AGENT_LABEL, RecordingRunner, RunOutput, Runner,
+    SystemRunner, install, install_with, plist, uninstall,
 };
 pub use logging::{file_subscriber, log_level};
 pub use migrate::claude_config_path;

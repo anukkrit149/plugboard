@@ -5,9 +5,9 @@ use wa_daemon::{DaemonDeps, DaemonServer, FakeOwnerAuth, RecordingNotifier, Syst
 use wa_domain::{AccountLabel, AccountStatus, IncomingMessage, MessageKind, Origin, SessionInput};
 use wa_ipc::{AdminRequest, BridgeRequest, IpcClient, Role};
 use wa_mcp::cli::{
-    DoctorFacts, InstallEnv, RecordingRunner, allowlist_warning, channel_command, connect_command,
-    connect_warning, doctor_report, file_subscriber, install, plist, print_snippet, render_status,
-    render_status_at, sanitize, uninstall,
+    AGENT_LABEL, DoctorFacts, InstallEnv, KNOWN_LIMITS, RecordingRunner, allowlist_warning,
+    channel_command, connect_command, connect_warning, doctor_report, file_subscriber, install,
+    install_with, plist, print_snippet, render_status, render_status_at, sanitize, uninstall,
 };
 use wa_session::FakeSessionFactory;
 use wa_store::{Paths, Store};
@@ -69,6 +69,64 @@ fn install_is_idempotent_and_registers_no_mcp_server() {
     let launchctl = commands(&runner, "launchctl");
     assert_eq!(launchctl.iter().filter(|c| c[1] == "bootstrap").count(), 1);
     assert_eq!(launchctl.iter().filter(|c| c[1] == "kickstart").count(), 1);
+}
+
+#[test]
+fn first_install_states_the_known_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let runner = RecordingRunner::default();
+    let text = install(&runner, &e).unwrap().join("\n");
+    let lower = text.to_lowercase();
+    assert!(lower.contains("unofficial"), "{text}");
+    assert!(lower.contains("ban"), "{text}");
+    assert!(lower.contains("spare number"), "{text}");
+    assert!(text.contains("macOS only"), "{text}");
+    assert!(
+        lower.contains("shell access is outside the boundary"),
+        "{text}"
+    );
+    assert!(text.contains("README"), "{text}");
+    for line in KNOWN_LIMITS {
+        assert!(text.contains(line), "missing {line:?}");
+    }
+    // The next steps still end the output.
+    assert!(text.trim_end().ends_with("inside a project."), "{text}");
+}
+
+#[test]
+fn reinstall_does_not_repeat_the_known_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let runner = RecordingRunner::default();
+    install(&runner, &e).unwrap();
+    let again = install(&runner, &e).unwrap().join("\n");
+    assert!(!again.contains(KNOWN_LIMITS[0]), "{again}");
+    assert!(!again.to_lowercase().contains("unofficial"), "{again}");
+
+    // A running daemon whose files are gone is still not a first install.
+    let other = tempfile::tempdir().unwrap();
+    let e = env(&other);
+    let runner = RecordingRunner::default();
+    runner.set_loaded(&e.service_for(AGENT_LABEL));
+    let text = install(&runner, &e).unwrap().join("\n");
+    assert!(!text.contains(KNOWN_LIMITS[0]), "{text}");
+}
+
+#[test]
+fn takeover_does_not_print_the_known_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    std::fs::create_dir_all(e.legacy_binary().parent().unwrap()).unwrap();
+    std::fs::write(e.legacy_binary(), b"old binary").unwrap();
+    let runner = RecordingRunner::default();
+    let lines = install_with(&runner, &e, &e.home.join(".claude.json")).unwrap();
+    let text = lines.join("\n");
+    assert!(
+        text.contains("Took over the existing wa-mcp install."),
+        "{text}"
+    );
+    assert!(!text.contains(KNOWN_LIMITS[0]), "{text}");
 }
 
 #[test]
