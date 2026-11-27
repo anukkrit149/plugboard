@@ -23,7 +23,7 @@ jobs:
     # workspace doesn't build on Linux yet. Tests use fakes, so no Touch ID runs.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install the pinned toolchain
         # Reads rust-toolchain.toml (channel and the rustfmt and clippy components).
