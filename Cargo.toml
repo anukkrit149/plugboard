@@ -13,6 +13,11 @@ exclude = ["probes"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+license = "BSD-2-Clause"
+# TODO: set once the public repository exists, then add
+# `repository.workspace = true` to crates/wa-mcp/Cargo.toml.
+# repository = "https://github.com/<owner>/plugboard"
 
 [workspace.dependencies]
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c" }
