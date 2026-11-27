@@ -13,20 +13,23 @@
 //!    session cookie, then redirects to `/` so the token leaves the URL.
 //! 4. Everything else needs that cookie.
 //!
+//! Linking a number is the only thing the page can start. Only a POST, which
+//! must carry the page's `Origin`, can begin it; see [`link`].
+//!
 //! The gate also adds the security headers to every response it produces.
 //! Requests too malformed for the HTTP parser are answered by hyper itself
 //! and never reach the gate.
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -38,6 +41,7 @@ use tokio::sync::watch;
 use wa_ipc::{IpcClient, Role};
 
 mod api;
+mod link;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_JS: &str = include_str!("assets/app.js");
@@ -83,6 +87,8 @@ struct Shared {
     cookie: String,
     token: Mutex<Option<String>>,
     sessions: Mutex<HashSet<String>>,
+    /// Linking the page has asked for and not yet started, by account label.
+    tickets: Mutex<HashMap<String, link::Ticket>>,
     /// Becomes `true` when the dashboard stops. New requests are refused and
     /// open event streams end.
     halt: watch::Sender<bool>,
@@ -110,6 +116,7 @@ impl Dashboard {
             cookie: format!("wa_mcp_dashboard_{port}"),
             token: Mutex::new(Some(token.clone())),
             sessions: Mutex::new(HashSet::new()),
+            tickets: Mutex::new(HashMap::new()),
             halt: watch::Sender::new(false),
         });
         Ok(Self {
@@ -166,11 +173,16 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/app.js", get(app_js))
         .route("/app.css", get(app_css))
         .route("/api/daemon", get(daemon))
-        .route("/api/accounts", get(api::accounts))
+        .route("/api/accounts", get(api::accounts).post(link::add))
         .route("/api/accounts/{label}/phone", get(api::phone))
+        .route(
+            "/api/accounts/{label}/pairing",
+            get(link::pairing).post(link::relink),
+        )
         .route("/api/events", get(api::events))
         .fallback(not_found)
         .with_state(shared.clone())
+        .layer(DefaultBodyLimit::max(link::MAX_BODY))
         // Added last, so it wraps every route, the fallback, and 405s.
         .layer(middleware::from_fn_with_state(shared, gate))
 }

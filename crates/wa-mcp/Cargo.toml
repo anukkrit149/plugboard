@@ -17,7 +17,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
 clap.workspace = true
-qrcode.workspace = true
+qrcode = { workspace = true, features = ["svg"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

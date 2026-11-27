@@ -23,6 +23,8 @@
 
 * { box-sizing: border-box; }
 
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
@@ -174,4 +176,110 @@ button:focus-visible { outline: 2px solid var(--ok); outline-offset: 2px; }
 }
 
 .empty h2 { margin: 0 0 4px; font-size: 16px; }
-.steps { overflow-wrap: anywhere; }
+.empty .hint { margin-top: 12px; overflow-wrap: anywhere; }
+
+button.secondary {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+button:disabled { opacity: 0.6; cursor: default; }
+
+.card button.secondary { margin-top: 12px; }
+
+.toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+.panel {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.panel h2 { margin: 0 0 12px; font-size: 16px; }
+.panel h2:focus { outline: none; }
+
+.field {
+  display: grid;
+  gap: 4px;
+  max-width: 440px;
+  margin-bottom: 12px;
+}
+
+.field label,
+.modes legend { font-weight: 600; }
+
+input[type="text"],
+input[type="tel"] {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+input:focus-visible { outline: 2px solid var(--ok); outline-offset: 1px; }
+
+.hint { margin: 0; color: var(--muted); font-size: 13px; }
+
+.modes {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+
+.modes legend { margin-bottom: 4px; padding: 0; }
+
+.mode {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.error { margin: 8px 0 0; color: var(--warn); }
+.success { color: var(--ok); }
+
+.stage {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* Always dark on white, so phones can read it in dark mode too. */
+.qr {
+  display: block;
+  width: 264px;
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.pair-code {
+  margin: 0;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 32px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.12em;
+}
