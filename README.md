@@ -2,7 +2,7 @@
 
 **Plug your WhatsApp into your coding agent, with you as the operator.**
 
-Plugboard (the command is `wa-mcp`) links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself.
+Plugboard (the command is `plugboard`) links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself.
 
 > [!WARNING]
 > **Plugboard is an unofficial client.** It is not affiliated with, endorsed by, or supported by WhatsApp or Meta. It speaks the WhatsApp Web protocol through the open-source [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library, which WhatsApp's terms of service do not allow. **WhatsApp can ban any number used with it, temporarily or permanently.** Use a spare number you can afford to lose, not your personal or main business number. You are responsible for how you use it.
@@ -12,15 +12,15 @@ Plugboard (the command is `wa-mcp`) links a WhatsApp number to your Mac as a lin
 - **macOS only.** The daemon runs under launchd and uses macOS owner authentication. Linux is planned but not started.
 - **Unofficial protocol library.** A WhatsApp change can break linking or messaging until whatsapp-rust catches up.
 - **Up to four accounts** per Mac.
-- **Shell access is outside the boundary.** wa-mcp controls what agents can do through its MCP tools. An agent that can run any shell command as your macOS user can read the data folder directly. See [Security](#security) for the deny rules that close the obvious paths.
+- **Shell access is outside the boundary.** Plugboard controls what agents can do through its MCP tools. An agent that can run any shell command as your macOS user can read the data folder directly. See [Security](#security) for the deny rules that close the obvious paths.
 - **The dashboard is read-only** for now. Linking, approving, and editing still happen in the terminal.
 
 ## Requirements
 
-- macOS, with FileVault turned on (`wa-mcp doctor` checks it)
+- macOS, with FileVault turned on (`plugboard doctor` checks it)
 - Touch ID, or your macOS login password as the fallback, for owner approvals
 - Rust 1.95 or newer and `git`. Building from a clone uses the pinned toolchain in `rust-toolchain.toml` automatically.
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) with `claude` on your `PATH`, for `wa-mcp connect`. Other MCP clients work with `wa-mcp connect --print`.
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) with `claude` on your `PATH`, for `plugboard connect`. Other MCP clients work with `plugboard connect --print`.
 - A phone with WhatsApp signed in to a spare number
 
 ## Quick start (5 minutes)
@@ -30,30 +30,30 @@ Plugboard (the command is `wa-mcp`) links a WhatsApp number to your Mac as a lin
 git clone <repository-url> plugboard
 cd plugboard
 cargo install --locked --path crates/wa-mcp
-wa-mcp install
+plugboard install
 
 # 2. Link a spare number: scan the QR code with your phone
-wa-mcp account add spare
-wa-mcp login spare
-wa-mcp status
+plugboard account add spare
+plugboard login spare
+plugboard status
 
 # 3. Give one project read access (asks for Touch ID)
 cd ~/code/my-project
-wa-mcp connect --accounts spare
+plugboard connect --accounts spare
 ```
 
-`wa-mcp connect` prints a list of deny rules. Add them to Claude Code's settings ([how](#claude-code-deny-rules)), then start Claude Code in that project and ask it to "list my WhatsApp accounts and the latest chats". To let it send, run `wa-mcp disconnect`, then `wa-mcp connect --accounts spare --allow-send`. Every send then waits in the outbox until you approve it with `wa-mcp outbox approve <id>`.
+`plugboard connect` prints a list of deny rules. Add them to Claude Code's settings ([how](#claude-code-deny-rules)), then start Claude Code in that project and ask it to "list my WhatsApp accounts and the latest chats". To let it send, run `plugboard disconnect`, then `plugboard connect --accounts spare --allow-send`. Every send then waits in the outbox until you approve it with `plugboard outbox approve <id>`.
 
 ## Install
 
 Installing is two steps:
 
-1. `cargo install --locked --path crates/wa-mcp` builds the `wa-mcp` binary into `~/.cargo/bin`.
-2. `wa-mcp install` copies the binary to `~/.local/bin/wa-mcp`, writes the launchd agent `~/Library/LaunchAgents/local.wa-mcp.daemon.plist`, and starts the daemon. It grants nothing and registers no MCP server. Running it again is safe.
+1. `cargo install --locked --path crates/wa-mcp` builds the `plugboard` binary into `~/.cargo/bin`.
+2. `plugboard install` copies the binary to `~/.local/bin/plugboard`, writes the launchd agent `~/Library/LaunchAgents/local.plugboard.daemon.plist`, and starts the daemon. It grants nothing and registers no MCP server. Running it again is safe.
 
-Projects you connect run `~/.local/bin/wa-mcp`, so **after upgrading, run `wa-mcp install` again**. It replaces that copy and restarts the daemon.
+Projects you connect run `~/.local/bin/plugboard`, so **after upgrading, run `plugboard install` again**. It replaces that copy and restarts the daemon.
 
-Once the repository is public you can also install straight from git. This ignores `rust-toolchain.toml`, so your default toolchain must be Rust 1.95 or newer:
+Once the repository is public you can also install straight from git. The package is still called `wa-mcp`, and it installs the `plugboard` command. This ignores `rust-toolchain.toml`, so your default toolchain must be Rust 1.95 or newer:
 
 ```bash
 cargo install --locked --git <repository-url> wa-mcp
@@ -62,14 +62,24 @@ cargo install --locked --git <repository-url> wa-mcp
 Check the install at any time:
 
 ```bash
-wa-mcp doctor
+plugboard doctor
 ```
 
 It checks the binary, the launchd agent, that the daemon answers, data folder (`0700`) and database (`0600`) permissions, FileVault, and the Time Machine exclusion.
 
-To remove the daemon, the binary, and every project registration it knows about, run `wa-mcp uninstall`. Your data stays unless you add `--purge`, which deletes all local messages, keys, and logs.
+To remove the daemon, the binary, and every project registration it knows about, run `plugboard uninstall`. Your data stays unless you add `--purge`, which deletes all local messages, keys, and logs.
 
 A Homebrew formula will follow the first tagged release.
+
+### Upgrading from wa-mcp
+
+Plugboard used to be called wa-mcp. Run `plugboard install` once and it takes over the old install:
+
+- It stops the old daemon and removes its launchd agent and binary.
+- It moves your data, media, and logs to the new folders listed under [Where data lives](#where-data-lives), keeping their permissions.
+- It points every connected project at the new binary with the access it already had, so you don't relink numbers or reconnect projects. Restart Claude Code in each project it lists.
+
+It then prints the new deny rules. Replace the old ones, which name `wa-mcp`, in `~/.claude/settings.json`. If both the old and the new data folder hold data, it stops before changing anything and tells you which folders to sort out.
 
 ## Link a number
 
@@ -78,17 +88,17 @@ Each account has a short label made of lowercase letters, digits, `-`, and `_`. 
 **With a QR code:**
 
 ```bash
-wa-mcp account add spare
-wa-mcp login spare
+plugboard account add spare
+plugboard login spare
 ```
 
-Scan the code in WhatsApp > Linked devices > Link a device. Codes rotate; if they all expire, run `wa-mcp login spare` again.
+Scan the code in WhatsApp > Linked devices > Link a device. Codes rotate; if they all expire, run `plugboard login spare` again.
 
 **With a pairing code** (when you can't scan the screen), store the number first, then ask for an 8-character code:
 
 ```bash
-wa-mcp account add work --phone <number with country code>
-wa-mcp login work --phone
+plugboard account add work --phone <number with country code>
+plugboard login work --phone
 ```
 
 Enter the code in WhatsApp > Linked devices > Link with phone number.
@@ -96,20 +106,20 @@ Enter the code in WhatsApp > Linked devices > Link with phone number.
 **Describe what each number is for.** Agents see the description in `list_accounts`, which helps them pick the right number:
 
 ```bash
-wa-mcp account describe work "Inbound sales leads from the website"
-wa-mcp account describe work --clear
+plugboard account describe work "Inbound sales leads from the website"
+plugboard account describe work --clear
 ```
 
 **Other account commands:**
 
 | Command | What it does |
 |---|---|
-| `wa-mcp status` | Health of every account: state, masked number, chat and message counts |
-| `wa-mcp reconnect <label>` | Resume an account that was replaced by another client or was outdated |
-| `wa-mcp logout <label>` | Unlink the account and delete its keys (Touch ID) |
-| `wa-mcp chats [query] [--account <label>]` | Find chats and their IDs, for example to allowlist a group |
+| `plugboard status` | Health of every account: state, masked number, chat and message counts |
+| `plugboard reconnect <label>` | Resume an account that was replaced by another client or was outdated |
+| `plugboard logout <label>` | Unlink the account and delete its keys (Touch ID) |
+| `plugboard chats [query] [--account <label>]` | Find chats and their IDs, for example to allowlist a group |
 
-WhatsApp unlinks a device when the phone stays offline for about 14 days. The daemon stops reconnecting on logout, ban, or replacement, sends a macOS notification, and `wa-mcp status` shows the state.
+WhatsApp unlinks a device when the phone stays offline for about 14 days. The daemon stops reconnecting on logout, ban, or replacement, sends a macOS notification, and `plugboard status` shows the state.
 
 ## Connect a project to Claude Code
 
@@ -117,15 +127,15 @@ Access is granted per project. Run `connect` inside the project folder:
 
 ```bash
 cd ~/code/my-project
-wa-mcp connect --accounts work,spare
+plugboard connect --accounts work,spare
 ```
 
 This asks for Touch ID, creates a grant for this folder and those accounts, and registers a `whatsapp` MCP server with Claude Code in **local scope**, so the access token is stored in your Claude Code config and never in the repository.
 
 - Grants are **read-only** unless you add `--allow-send`.
-- `wa-mcp disconnect` revokes the grant immediately and removes the registration.
-- A project has one grant at a time. To change its accounts or send access, run `wa-mcp disconnect`, then `connect` again.
-- For another MCP client, `wa-mcp connect --accounts work --print` prints a stdio config with the token in it. **Don't commit it.**
+- `plugboard disconnect` revokes the grant immediately and removes the registration.
+- A project has one grant at a time. To change its accounts or send access, run `plugboard disconnect`, then `connect` again.
+- For another MCP client, `plugboard connect --accounts work --print` prints a stdio config with the token in it. **Don't commit it.**
 
 ### Claude Code deny rules
 
@@ -135,16 +145,17 @@ This asks for Touch ID, creates a grant for this folder and those accounts, and 
 {
   "permissions": {
     "deny": [
-      "Read(//Users/<you>/Library/Application Support/wa-mcp.noindex/**)",
-      "Edit(//Users/<you>/Library/Application Support/wa-mcp.noindex/**)",
-      "Bash(wa-mcp outbox *)",
-      "Bash(wa-mcp account *)",
-      "Bash(wa-mcp dashboard)",
-      "Bash(wa-mcp dashboard *)",
-      "Bash(wa-mcp allowlist *)",
-      "Bash(wa-mcp mode *)",
-      "Bash(wa-mcp connect *)",
-      "Bash(wa-mcp logout *)"
+      "Read(//Users/<you>/Library/Application Support/plugboard.noindex/**)",
+      "Edit(//Users/<you>/Library/Application Support/plugboard.noindex/**)",
+      "Bash(plugboard outbox *)",
+      "Bash(plugboard account *)",
+      "Bash(plugboard dashboard)",
+      "Bash(plugboard dashboard *)",
+      "Bash(plugboard allowlist *)",
+      "Bash(plugboard alias *)",
+      "Bash(plugboard mode *)",
+      "Bash(plugboard connect *)",
+      "Bash(plugboard logout *)"
     ]
   }
 }
@@ -181,15 +192,15 @@ Each account has a send mode. New accounts start in `approve`.
 | `allowlist` | Sends to allowlisted chats go out at once; the rest wait for approval |
 
 ```bash
-wa-mcp outbox                         # held messages with recipient and full text
-wa-mcp outbox approve <id>            # send it (Touch ID)
-wa-mcp outbox deny <id>               # discard it
-wa-mcp mode work allowlist            # change the send mode (Touch ID)
-wa-mcp allowlist add work <chat>      # let agents message this chat without approval (Touch ID)
-wa-mcp allowlist remove work <chat>   # require approval again
+plugboard outbox                         # held messages with recipient and full text
+plugboard outbox approve <id>            # send it (Touch ID)
+plugboard outbox deny <id>               # discard it
+plugboard mode work allowlist            # change the send mode (Touch ID)
+plugboard allowlist add work <chat>      # let agents message this chat without approval (Touch ID)
+plugboard allowlist remove work <chat>   # require approval again
 ```
 
-`<chat>` is a phone number or a chat ID from `wa-mcp chats`. **An allowlist entry is standing approval:** any agent with send access to that account can message the chat, including when a received message prompted it. Be careful with groups, where every member can influence the agent.
+`<chat>` is a phone number or a chat ID from `plugboard chats`. **An allowlist entry is standing approval:** any agent with send access to that account can message the chat, including when a received message prompted it. Be careful with groups, where every member can influence the agent.
 
 Rate limits apply in every mode: one send per 5 seconds and 20 per hour per account, and 5 per 10 minutes per chat. A send whose outcome is unknown is never retried automatically.
 
@@ -198,7 +209,7 @@ Rate limits apply in every mode: one send per 5 seconds and 20 per hour per acco
 Agents usually create subscriptions themselves with `create_subscription` and read them with `wait_for_events`. You can also create one for the current project:
 
 ```bash
-wa-mcp subscription add leads --accounts work --chats <chat>,<chat>
+plugboard subscription add leads --accounts work --chats <chat>,<chat>
 ```
 
 `--senders` filters by sender the same way.
@@ -206,14 +217,14 @@ wa-mcp subscription add leads --accounts work --chats <chat>,<chat>
 **Experimental:** a Claude Code channel can notify a running session when a subscription has new events. It carries no message text. After the project is connected and the subscription exists:
 
 ```bash
-wa-mcp connect --channel leads
+plugboard connect --channel leads
 claude --dangerously-load-development-channels server:whatsapp-channel
 ```
 
 ## Dashboard
 
 ```bash
-wa-mcp dashboard
+plugboard dashboard
 ```
 
 This opens a local page that shows one card per account: label, description, masked phone number, connection state, last connected time, chat count, messages today, total messages, and messages that couldn't be decrypted. Counts update live as messages arrive. Press Ctrl-C to stop it. Use `--no-open` to print the sign-in link instead of opening a browser.
@@ -229,19 +240,19 @@ The page shows counts and chat names only, never message text, so a hostile mess
 - **Untrusted content is labeled.** Everything that came from WhatsApp is returned to agents inside an `external_untrusted` object, and tool descriptions tell the agent to treat it as data, not instructions. Account descriptions you write are returned outside it.
 - **Send controls.** Send modes, the outbox, rate limits, and an audit log are enforced in the daemon, not in the agent's client.
 - **Data at rest.** The data folder is named `.noindex` so Spotlight skips it, and is excluded from Time Machine. Encryption at rest relies on FileVault.
-- **Dashboard.** `wa-mcp dashboard` is the only listener, and only while the command runs. It binds `127.0.0.1` on a random port. The link carries a one-time token that is swapped for an `HttpOnly`, `SameSite=Strict` cookie on first load. Every request must have this server's own `Host`, and a matching `Origin` when one is sent; anything else gets `403`. That blocks DNS rebinding and cross-site requests. Stopping the command closes the port.
+- **Dashboard.** `plugboard dashboard` is the only listener, and only while the command runs. It binds `127.0.0.1` on a random port. The link carries a one-time token that is swapped for an `HttpOnly`, `SameSite=Strict` cookie on first load. Every request must have this server's own `Host`, and a matching `Origin` when one is sent; anything else gets `403`. That blocks DNS rebinding and cross-site requests. Stopping the command closes the port.
 
-**The boundary.** wa-mcp enforces all of this against agents that act through its MCP tools. An agent with unrestricted shell access as your macOS user is outside that boundary: it could read the database and config, read grant tokens, or talk to the socket. Add the [deny rules](#claude-code-deny-rules), and don't give agents unrestricted shell access on a Mac with a linked number. Stronger isolation, such as a separate macOS user, is out of scope for now.
+**The boundary.** Plugboard enforces all of this against agents that act through its MCP tools. An agent with unrestricted shell access as your macOS user is outside that boundary: it could read the database and config, read grant tokens, or talk to the socket. Add the [deny rules](#claude-code-deny-rules), and don't give agents unrestricted shell access on a Mac with a linked number. Stronger isolation, such as a separate macOS user, is out of scope for now.
 
 ### Where data lives
 
 | Path | Contents |
 |---|---|
-| `~/Library/Application Support/wa-mcp.noindex/` | Databases, session keys, config |
-| `~/Library/Caches/wa-mcp/` | Downloaded media |
-| `~/Library/Logs/wa-mcp/` | Daemon logs |
-| `~/Library/LaunchAgents/local.wa-mcp.daemon.plist` | launchd agent |
-| `~/.local/bin/wa-mcp` | Installed binary |
+| `~/Library/Application Support/plugboard.noindex/` | Databases, session keys, config |
+| `~/Library/Caches/plugboard/` | Downloaded media |
+| `~/Library/Logs/plugboard/` | Daemon logs |
+| `~/Library/LaunchAgents/local.plugboard.daemon.plist` | launchd agent |
+| `~/.local/bin/plugboard` | Installed binary |
 
 ## Coming soon
 
@@ -264,7 +275,7 @@ The workspace builds on macOS only for now. Tests use a fake WhatsApp session an
 | `wa-store` | SQLite storage, grants, outbox, audit log |
 | `wa-ipc` | Unix socket protocol between the CLI, the bridge, and the daemon |
 | `wa-daemon` | The always-on daemon |
-| `wa-mcp` | The CLI, the MCP bridge, and the dashboard |
+| `wa-mcp` | The `plugboard` command: the CLI, the MCP bridge, and the dashboard |
 
 ## License
 

@@ -1,5 +1,5 @@
 //! The local dashboard: a short-lived web page on `127.0.0.1`, served by this
-//! process while `wa-mcp dashboard` runs. It talks to the daemon over the Unix
+//! process while `plugboard dashboard` runs. It talks to the daemon over the Unix
 //! socket as an owner, like the other terminal commands, so the daemon itself
 //! still opens no network port.
 //!
@@ -113,7 +113,7 @@ impl Dashboard {
         let shared = Arc::new(Shared {
             socket,
             hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")],
-            cookie: format!("wa_mcp_dashboard_{port}"),
+            cookie: format!("plugboard_dashboard_{port}"),
             token: Mutex::new(Some(token.clone())),
             sessions: Mutex::new(HashSet::new()),
             tickets: Mutex::new(HashMap::new()),
@@ -216,7 +216,7 @@ async fn not_found() -> Response {
 fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
-        "Forbidden. Open the link printed by `wa-mcp dashboard`.",
+        "Forbidden. Open the link printed by `plugboard dashboard`.",
     )
         .into_response()
 }

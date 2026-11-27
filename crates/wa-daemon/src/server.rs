@@ -44,7 +44,7 @@ fn finish(result: Result<serde_json::Value, IpcError>) -> ResponseBody {
 }
 
 /// Streams login progress. A client that hangs up ends the login at once, so
-/// a closed dashboard tab or a stopped `wa-mcp login` gives the account back
+/// a closed dashboard tab or a stopped `plugboard login` gives the account back
 /// instead of holding it until the login times out.
 async fn stream_login(
     stream: &mut UnixStream,
@@ -124,7 +124,7 @@ pub(crate) async fn handle_connection(mut stream: UnixStream, service: Arc<Servi
     if hello.version != IPC_VERSION {
         let error = IpcError::new(
             ErrorCode::VersionMismatch,
-            "wa-mcp versions don't match. Reinstall with `wa-mcp install`.",
+            "Plugboard versions don't match. Reinstall with `plugboard install`.",
         );
         let _ = write_frame(&mut stream, &HelloReply::Refused(error)).await;
         return;

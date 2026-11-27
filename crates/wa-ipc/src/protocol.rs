@@ -194,7 +194,7 @@ pub enum AdminRequest {
         label: AccountLabel,
         description: Option<String>,
     },
-    /// Names a chat wa-mcp has already seen. No Touch ID: an alias never
+    /// Names a chat Plugboard has already seen. No Touch ID: an alias never
     /// changes who can be messaged. The alias is raw text, so the daemon can
     /// refuse bad input with a clear error.
     AliasAdd {

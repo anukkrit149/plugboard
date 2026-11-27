@@ -33,18 +33,18 @@ fn check(name: &str, ok: bool, fix: &str) -> Check {
 
 pub fn doctor_report(f: &DoctorFacts) -> Vec<Check> {
     vec![
-        check("binary", f.binary_installed, "run `wa-mcp install`"),
-        check("launchd agent", f.agent_loaded, "run `wa-mcp install`"),
-        check("daemon", f.daemon_reachable, "run `wa-mcp install`"),
+        check("binary", f.binary_installed, "run `plugboard install`"),
+        check("launchd agent", f.agent_loaded, "run `plugboard install`"),
+        check("daemon", f.daemon_reachable, "run `plugboard install`"),
         check(
             "data directory permissions",
             f.root_mode == Some(0o700),
-            "must be 0700; run `wa-mcp install`",
+            "must be 0700; run `plugboard install`",
         ),
         check(
             "database permissions",
             f.db_mode == Some(0o600),
-            "must be 0600; run `wa-mcp install`",
+            "must be 0600; run `plugboard install`",
         ),
         check(
             "FileVault",
@@ -54,7 +54,7 @@ pub fn doctor_report(f: &DoctorFacts) -> Vec<Check> {
         check(
             "Time Machine exclusion",
             f.time_machine_excluded == Some(true),
-            "run `wa-mcp install` so private data stays out of backups",
+            "run `plugboard install` so private data stays out of backups",
         ),
     ]
 }

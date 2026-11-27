@@ -61,20 +61,20 @@ pub fn connect_warning(paths: &Paths) -> String {
     let root = paths.root.display().to_string();
     let rule_path = format!("/{root}/**");
     format!(
-        "Security: wa-mcp enforces access for agents using its MCP tools. An agent with \
+        "Security: Plugboard enforces access for agents using its MCP tools. An agent with \
          unrestricted shell access as your macOS user can bypass this by reading {root} directly.\n\
          Add these deny rules to Claude Code's permissions:\n  \
          Read({rule_path})\n  \
          Edit({rule_path})\n  \
-         Bash(wa-mcp outbox *)\n  \
-         Bash(wa-mcp account *)\n  \
-         Bash(wa-mcp dashboard)\n  \
-         Bash(wa-mcp dashboard *)\n  \
-         Bash(wa-mcp allowlist *)\n  \
-         Bash(wa-mcp alias *)\n  \
-         Bash(wa-mcp mode *)\n  \
-         Bash(wa-mcp connect *)\n  \
-         Bash(wa-mcp logout *)"
+         Bash(plugboard outbox *)\n  \
+         Bash(plugboard account *)\n  \
+         Bash(plugboard dashboard)\n  \
+         Bash(plugboard dashboard *)\n  \
+         Bash(plugboard allowlist *)\n  \
+         Bash(plugboard alias *)\n  \
+         Bash(plugboard mode *)\n  \
+         Bash(plugboard connect *)\n  \
+         Bash(plugboard logout *)"
     )
 }
 
@@ -110,8 +110,8 @@ pub async fn connect(
     let project_key = project.display().to_string();
     if args.channel.is_some() && !args.accounts.is_empty() {
         bail!(
-            "connect the project first, create a subscription with `wa-mcp subscription add`, \
-             then run `wa-mcp connect --channel <name>`"
+            "connect the project first, create a subscription with `plugboard subscription add`, \
+             then run `plugboard connect --channel <name>`"
         );
     }
     if args.channel.is_none() && args.accounts.is_empty() {

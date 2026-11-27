@@ -1,4 +1,4 @@
-//! I/O-free domain types shared by every wa-mcp crate.
+//! I/O-free domain types shared by every Plugboard crate.
 
 mod event;
 mod ids;

@@ -11,6 +11,11 @@ readme = "../../README.md"
 keywords = ["whatsapp", "mcp", "claude", "agent", "cli"]
 categories = ["command-line-utilities"]
 
+# The package keeps its internal crate name; the command is `plugboard`.
+[[bin]]
+name = "plugboard"
+path = "src/main.rs"
+
 [dependencies]
 wa-daemon = { path = "../wa-daemon" }
 wa-domain = { path = "../wa-domain" }

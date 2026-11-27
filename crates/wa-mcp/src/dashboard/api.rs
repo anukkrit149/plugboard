@@ -32,7 +32,7 @@ const EVENT_BUFFER: usize = 16;
 pub(super) fn daemon_down() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": "The wa-mcp daemon isn't running." })),
+        Json(json!({ "error": "The Plugboard daemon isn't running." })),
     )
         .into_response()
 }
@@ -78,7 +78,7 @@ fn attention(state: &str, label: &str) -> Value {
         "logged_out" => (
             "problem",
             "WhatsApp logged this number out. Link it again with",
-            Some(format!("wa-mcp login {label}")),
+            Some(format!("plugboard login {label}")),
         ),
         "temp_banned" => (
             "problem",
@@ -87,18 +87,18 @@ fn attention(state: &str, label: &str) -> Value {
         ),
         "outdated" => (
             "problem",
-            "This version of wa-mcp is outdated. Upgrade it, then run",
-            Some(format!("wa-mcp reconnect {label}")),
+            "This version of Plugboard is outdated. Upgrade it, then run",
+            Some(format!("plugboard reconnect {label}")),
         ),
         "replaced" => (
             "problem",
             "Another client replaced this link, so it stopped. Resume it with",
-            Some(format!("wa-mcp reconnect {label}")),
+            Some(format!("plugboard reconnect {label}")),
         ),
         "unlinked" => (
             "info",
             "Not linked yet. Link it with",
-            Some(format!("wa-mcp login {label}")),
+            Some(format!("plugboard login {label}")),
         ),
         _ => return Value::Null,
     };

@@ -50,7 +50,7 @@ pub enum StoreError {
     AliasTaken,
     #[error("that chat already has an alias on this account")]
     ChatAlreadyAliased,
-    #[error("only chats wa-mcp has already seen can have an alias")]
+    #[error("only chats Plugboard has already seen can have an alias")]
     ChatNotSeen,
     #[error("no alias with that name on this account")]
     UnknownAlias,

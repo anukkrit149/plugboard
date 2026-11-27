@@ -37,7 +37,7 @@ fn evaluate() -> String {
         };
         let _ = tx.send(outcome);
     });
-    let reason = NSString::from_str("wa-mcp Touch ID probe");
+    let reason = NSString::from_str("Plugboard Touch ID probe");
     // SAFETY: the reply block only sends on a channel, so it is Send-safe.
     unsafe {
         let ctx = LAContext::new();

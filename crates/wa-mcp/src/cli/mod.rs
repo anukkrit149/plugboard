@@ -1,4 +1,4 @@
-//! The `wa-mcp` command line.
+//! The `plugboard` command line.
 
 mod account;
 mod alias;
@@ -39,7 +39,7 @@ use wa_session::real::RealSessionFactory;
 use wa_store::Paths;
 
 #[derive(Parser)]
-#[command(name = "wa-mcp", version, about = "Local WhatsApp MCP daemon")]
+#[command(name = "plugboard", version, about = "Local WhatsApp MCP daemon")]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -154,11 +154,11 @@ enum AccountCommand {
 
 #[derive(Subcommand)]
 enum AliasCommand {
-    /// Name a chat wa-mcp has already seen, for example `sales/lead-ravi <chat>`.
+    /// Name a chat Plugboard has already seen, for example `sales/lead-ravi <chat>`.
     Add {
         /// account/alias
         target: String,
-        /// A phone number or chat ID from `wa-mcp chats`.
+        /// A phone number or chat ID from `plugboard chats`.
         chat: String,
     },
     /// Rename an alias. It keeps pointing at the same chat.
@@ -329,7 +329,7 @@ pub async fn run() -> anyhow::Result<()> {
                 },
             )
             .await?;
-            println!("Added {name}. Link it with `wa-mcp login {name}`.");
+            println!("Added {name}. Link it with `plugboard login {name}`.");
             Ok(())
         }
         Command::Account {
@@ -486,7 +486,7 @@ pub async fn run() -> anyhow::Result<()> {
                     let chat = chat(&raw)?;
                     if chat.is_alias() {
                         bail!(
-                            "point the alias at a phone number or chat ID; `wa-mcp chats` lists them"
+                            "point the alias at a phone number or chat ID; `plugboard chats` lists them"
                         );
                     }
                     let row = admin(

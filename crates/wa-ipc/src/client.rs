@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 fn unavailable() -> IpcError {
     IpcError::new(
         ErrorCode::DaemonUnavailable,
-        "the wa-mcp daemon is not reachable. Run `wa-mcp status`.",
+        "the Plugboard daemon is not reachable. Run `plugboard status`.",
     )
 }
 

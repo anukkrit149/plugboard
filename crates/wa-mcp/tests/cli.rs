@@ -15,7 +15,7 @@ use wa_store::{Paths, Store};
 fn env(dir: &tempfile::TempDir) -> InstallEnv {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let exe = dir.path().join("built-wa-mcp");
+    let exe = dir.path().join("built-plugboard");
     std::fs::write(&exe, b"binary").unwrap();
     let paths = Paths::under(dir.path().join("data"));
     paths.ensure().unwrap();
@@ -40,7 +40,7 @@ fn plist_uses_label_runatload_keepalive_and_absolute_binary() {
     let dir = tempfile::tempdir().unwrap();
     let e = env(&dir);
     let text = plist(&e);
-    assert!(text.contains("<string>local.wa-mcp.daemon</string>"));
+    assert!(text.contains("<string>local.plugboard.daemon</string>"));
     assert!(text.contains("<key>RunAtLoad</key><true/>"));
     assert!(text.contains("<key>KeepAlive</key><true/>"));
     assert!(text.contains(&format!("<string>{}</string>", e.binary().display())));
@@ -53,7 +53,7 @@ fn plist_escapes_xml_in_paths() {
     let dir = tempfile::tempdir().unwrap();
     let mut e = env(&dir);
     e.home = PathBuf::from("/Users/a&b");
-    assert!(plist(&e).contains("/Users/a&amp;b/.local/bin/wa-mcp"));
+    assert!(plist(&e).contains("/Users/a&amp;b/.local/bin/plugboard"));
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn install_is_idempotent_and_registers_no_mcp_server() {
 
 #[test]
 fn connect_registers_local_scope_only() {
-    let call = connect_command("tok", "/Users/x/.local/bin/wa-mcp");
+    let call = connect_command("tok", "/Users/x/.local/bin/plugboard");
     assert_eq!(call[..5], ["claude", "mcp", "add", "--scope", "local"]);
     assert!(call.iter().any(|a| a == "WA_MCP_GRANT=tok"));
     assert_eq!(call[5], "whatsapp");
@@ -83,14 +83,14 @@ fn connect_registers_local_scope_only() {
 
 #[test]
 fn connect_print_warns_not_to_commit() {
-    let text = print_snippet("tok", "/bin/wa-mcp", None);
+    let text = print_snippet("tok", "/bin/plugboard", None);
     assert!(text.contains("WA_MCP_GRANT"));
     assert!(text.to_lowercase().contains("do not commit"));
 }
 
 #[test]
 fn channel_connect_registers_whatsapp_channel() {
-    let call = channel_command("tok", "/bin/wa-mcp", "triage");
+    let call = channel_command("tok", "/bin/plugboard", "triage");
     assert_eq!(call[5], "whatsapp-channel");
     assert_eq!(call[call.len() - 3..], ["serve", "--channel", "triage"]);
     assert!(call.iter().any(|a| a == "WA_MCP_GRANT=tok"));
@@ -105,14 +105,14 @@ fn connect_warns_about_shell_boundary_and_prints_deny_rules() {
     assert!(text.contains(&e.paths.root.display().to_string()));
     assert!(text.contains("Read("));
     assert!(text.contains("Edit("));
-    assert!(text.contains("Bash(wa-mcp outbox"));
-    assert!(text.contains("Bash(wa-mcp allowlist"));
-    assert!(text.contains("Bash(wa-mcp alias *)"));
+    assert!(text.contains("Bash(plugboard outbox"));
+    assert!(text.contains("Bash(plugboard allowlist"));
+    assert!(text.contains("Bash(plugboard alias *)"));
     // Descriptions reach agents as trusted text, so agents mustn't write them.
-    assert!(text.contains("Bash(wa-mcp account"));
+    assert!(text.contains("Bash(plugboard account"));
     // The dashboard holds owner power, and `--no-open` prints its sign-in link.
-    assert!(text.contains("Bash(wa-mcp dashboard)"));
-    assert!(text.contains("Bash(wa-mcp dashboard *)"));
+    assert!(text.contains("Bash(plugboard dashboard)"));
+    assert!(text.contains("Bash(plugboard dashboard *)"));
 }
 
 #[test]

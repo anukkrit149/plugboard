@@ -5,7 +5,7 @@ use mac_notification_sys::Notification;
 
 fn main() {
     match Notification::new()
-        .title("wa-mcp probe")
+        .title("Plugboard probe")
         .message("If you can see this, notifications work from this launch context.")
         .send()
     {

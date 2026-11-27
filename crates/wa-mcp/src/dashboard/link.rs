@@ -143,7 +143,7 @@ fn refusal_text(e: &IpcError) -> String {
     match e.code {
         ErrorCode::Invalid | ErrorCode::Unavailable => sentence(&e.message),
         ErrorCode::NotFound => "There's no account with that label.".to_owned(),
-        ErrorCode::DaemonUnavailable => "The wa-mcp daemon isn't running.".to_owned(),
+        ErrorCode::DaemonUnavailable => "The Plugboard daemon isn't running.".to_owned(),
         _ => "The daemon couldn't do that. Try again.".to_owned(),
     }
 }

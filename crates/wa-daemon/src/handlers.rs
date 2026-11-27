@@ -140,7 +140,7 @@ fn store_error(e: StoreError) -> IpcError {
             "that chat already has an alias on this account. Remove it first to use a new name.",
         ),
         StoreError::ChatNotSeen => invalid(
-            "only chats wa-mcp has already seen can have an alias. Run `wa-mcp chats` to find one.",
+            "only chats Plugboard has already seen can have an alias. Run `plugboard chats` to find one.",
         ),
         StoreError::UnknownAlias => unknown_alias(),
         StoreError::Sqlite(_) | StoreError::Io(_) => internal(),
@@ -260,7 +260,7 @@ fn pairable(status: &AccountStatus) -> Result<(), IpcError> {
     match status {
         AccountStatus::Unlinked | AccountStatus::LoggedOut | AccountStatus::Linking => Ok(()),
         _ => Err(invalid(
-            "this account is already linked. Run `wa-mcp logout` before linking it again.",
+            "this account is already linked. Run `plugboard logout` before linking it again.",
         )),
     }
 }
@@ -408,7 +408,7 @@ impl Service {
         let not_connected = || {
             IpcError::new(
                 ErrorCode::NotConnected,
-                "this project is not connected. Run `wa-mcp connect --accounts <name>` in it.",
+                "this project is not connected. Run `plugboard connect --accounts <name>` in it.",
             )
         };
         let token = token.ok_or_else(not_connected)?.to_owned();

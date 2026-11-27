@@ -388,5 +388,5 @@ async fn outdated_alert_names_the_command_that_resumes_it() {
     fake.exit(SessionExit::Outdated);
     wait_status(&r.sup, &work, AccountStatus::Outdated).await;
     let notes = r.notifier.notes();
-    assert!(notes[0].1.contains("wa-mcp reconnect"), "{}", notes[0].1);
+    assert!(notes[0].1.contains("plugboard reconnect"), "{}", notes[0].1);
 }

@@ -54,7 +54,7 @@ pub fn render_status_at(status: &Value, now_ms: i64) -> String {
         return "No accounts.".to_owned();
     };
     if accounts.is_empty() {
-        return "No accounts. Add one with `wa-mcp account add <label>`.".to_owned();
+        return "No accounts. Add one with `plugboard account add <label>`.".to_owned();
     }
     accounts
         .iter()

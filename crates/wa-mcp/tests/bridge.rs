@@ -303,7 +303,7 @@ async fn no_grant_returns_connect_instruction() {
     let c = client(r.socket.clone(), None).await;
     let result = call(&c, "list_accounts", json!({})).await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text(&result).contains("wa-mcp connect"));
+    assert!(text(&result).contains("plugboard connect"));
     assert_eq!(json_of(&result)["error"]["code"], "not_connected");
 }
 
@@ -314,7 +314,7 @@ async fn daemon_down_returns_status_instruction() {
     r.stop_daemon().await;
     let result = call(&c, "list_accounts", json!({})).await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text(&result).contains("wa-mcp status"));
+    assert!(text(&result).contains("plugboard status"));
 }
 
 #[tokio::test]

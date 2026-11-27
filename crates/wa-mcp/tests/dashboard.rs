@@ -204,7 +204,7 @@ impl Rig {
     }
 
     fn cookie_name(&self) -> String {
-        format!("wa_mcp_dashboard_{}", self.addr.port())
+        format!("plugboard_dashboard_{}", self.addr.port())
     }
 
     async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
@@ -441,7 +441,7 @@ async fn the_token_signs_in_once_and_leaves_the_url() {
     let cookie = set.split(';').next().unwrap();
     let page = rig.get("/", cookie).await;
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("<title>wa-mcp dashboard</title>"));
+    assert!(page.body.contains("<title>Plugboard dashboard</title>"));
 
     let again = rig.send("GET", &path, &[("Host", &host)]).await;
     assert_eq!(again.status, 403);
@@ -464,7 +464,10 @@ async fn a_wrong_token_is_refused_and_the_real_one_still_works() {
 async fn requests_without_the_session_cookie_are_refused() {
     let rig = Rig::start().await;
     let cookie = rig.sign_in().await;
-    let other_port = format!("wa_mcp_dashboard_1={}", cookie.split_once('=').unwrap().1);
+    let other_port = format!(
+        "plugboard_dashboard_1={}",
+        cookie.split_once('=').unwrap().1
+    );
     let made_up = format!("{}={}", rig.cookie_name(), "a".repeat(64));
     for path in [
         "/",
@@ -811,7 +814,7 @@ async fn cards_show_a_masked_number_and_reveal_shows_the_full_one() {
     assert_eq!(spare["phone"], Value::Null);
     assert_eq!(spare["description"], Value::Null);
     assert_eq!(spare["attention"]["tone"], "info");
-    assert_eq!(spare["attention"]["command"], "wa-mcp login spare");
+    assert_eq!(spare["attention"]["command"], "plugboard login spare");
 
     let reveal = rig.get("/api/accounts/work/phone", &cookie).await;
     assert_eq!(reveal.status, 200);
@@ -855,10 +858,10 @@ async fn troubled_accounts_say_what_to_do() {
             .clone()
     };
     for (name, state, command) in [
-        ("gone", "logged_out", Some("wa-mcp login gone")),
+        ("gone", "logged_out", Some("plugboard login gone")),
         ("banned", "temp_banned", None),
-        ("old", "outdated", Some("wa-mcp reconnect old")),
-        ("moved", "replaced", Some("wa-mcp reconnect moved")),
+        ("old", "outdated", Some("plugboard reconnect old")),
+        ("moved", "replaced", Some("plugboard reconnect moved")),
     ] {
         let card = account(name);
         assert_eq!(card["state"], state, "{name}");

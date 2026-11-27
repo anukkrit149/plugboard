@@ -102,7 +102,7 @@ impl Rig {
             .await
     }
 
-    /// The description `wa-mcp status` sees for an account.
+    /// The description `plugboard status` sees for an account.
     async fn owner_sees(&self, label: &str) -> Value {
         let status = self.cli().await.admin(AdminRequest::Status).await.unwrap();
         status["accounts"]

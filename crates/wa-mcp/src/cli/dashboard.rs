@@ -1,4 +1,4 @@
-//! `wa-mcp dashboard`: serves the local page until Ctrl-C.
+//! `plugboard dashboard`: serves the local page until Ctrl-C.
 
 use super::install::Runner;
 use crate::dashboard::Dashboard;
@@ -15,7 +15,7 @@ pub fn open_browser(runner: &dyn Runner, url: &str, open: bool) -> bool {
 
 pub async fn run(runner: &dyn Runner, paths: &Paths, open: bool) -> anyhow::Result<()> {
     if IpcClient::connect(&paths.socket, Role::Cli).await.is_err() {
-        println!("The wa-mcp daemon isn't running. Start it with `wa-mcp install`.");
+        println!("The Plugboard daemon isn't running. Start it with `plugboard install`.");
     }
     let dashboard = Dashboard::bind(paths.socket.clone()).await?;
     let url = dashboard.login_url();

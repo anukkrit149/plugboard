@@ -1,5 +1,5 @@
 #!/bin/bash
-# Samples wa-mcp resource use into a CSV. Records process metrics and file sizes
+# Samples Plugboard resource use into a CSV. Records process metrics and file sizes
 # only, never message data, phone numbers, or tokens.
 #
 # Usage: scripts/measure.sh <minutes> [output.csv]
@@ -12,9 +12,9 @@ if [[ $# -lt 1 || ! "$1" =~ ^[0-9]+$ ]]; then
 fi
 
 minutes=$1
-out=${2:-wa-mcp-measure-$(date +%Y%m%d-%H%M%S).csv}
+out=${2:-plugboard-measure-$(date +%Y%m%d-%H%M%S).csv}
 interval=${WA_MEASURE_INTERVAL:-30}
-root=${WA_MCP_HOME:-$HOME/Library/Application Support/wa-mcp.noindex}
+root=${WA_MCP_HOME:-$HOME/Library/Application Support/plugboard.noindex}
 
 file_kb() {
   local total=0 size path
@@ -43,8 +43,8 @@ sample_process() {
 
 processes() {
   ps -axo pid=,command= | awk '
-    $2 ~ /(^|\/)wa-mcp$/ && $3 == "daemon" { print $1, "daemon" }
-    $2 ~ /(^|\/)wa-mcp$/ && $3 == "serve"  { print $1, "bridge" }'
+    $2 ~ /(^|\/)plugboard$/ && $3 == "daemon" { print $1, "daemon" }
+    $2 ~ /(^|\/)plugboard$/ && $3 == "serve"  { print $1, "bridge" }'
 }
 
 echo "timestamp,role,pid,footprint_kb,rss_kb,cpu_seconds,open_files,app_db_kb,protocol_db_kb" > "$out"
@@ -68,5 +68,5 @@ awk -F, 'NR > 1 && $2 == "daemon" {
   if (!n++) { c0 = $6 } c1 = $6; if ($4 > peak) peak = $4; last = $4
 } END {
   if (n) printf "Daemon: %d samples, last %.1f MB, peak %.1f MB, CPU used %.2f s\n", n, last/1024, peak/1024, c1-c0
-  else print "No daemon samples. Is wa-mcp running?"
+  else print "No daemon samples. Is Plugboard running?"
 }' "$out"

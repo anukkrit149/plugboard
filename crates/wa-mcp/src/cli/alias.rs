@@ -1,4 +1,4 @@
-//! `wa-mcp alias`: owner-chosen names for chats, such as `sales/lead-ravi`.
+//! `plugboard alias`: owner-chosen names for chats, such as `sales/lead-ravi`.
 
 use super::status::sanitize;
 use serde_json::Value;
@@ -52,9 +52,8 @@ fn line(row: &Value) -> String {
 pub fn render_aliases(list: &Value) -> String {
     match list.as_array().filter(|rows| !rows.is_empty()) {
         Some(rows) => rows.iter().map(line).collect::<Vec<_>>().join("\n"),
-        None => {
-            "No aliases yet. Add one with `wa-mcp alias add <account>/<alias> <chat>`.".to_owned()
-        }
+        None => "No aliases yet. Add one with `plugboard alias add <account>/<alias> <chat>`."
+            .to_owned(),
     }
 }
 
@@ -105,6 +104,6 @@ mod tests {
 
     #[test]
     fn an_empty_list_says_how_to_add_one() {
-        assert!(render_aliases(&json!([])).contains("wa-mcp alias add"));
+        assert!(render_aliases(&json!([])).contains("plugboard alias add"));
     }
 }

@@ -153,8 +153,8 @@ function emptyState() {
   button.dataset.focusKey = "add";
   button.addEventListener("click", () => openForm(null));
   const terminal = el("p", "hint");
-  withCommand(terminal, "Or in a terminal, run", "wa-mcp account add <label>");
-  withCommand(terminal, ", then", "wa-mcp login <label>");
+  withCommand(terminal, "Or in a terminal, run", "plugboard account add <label>");
+  withCommand(terminal, ", then", "plugboard login <label>");
   box.append(button, terminal);
   return box;
 }
@@ -252,7 +252,7 @@ async function startLink(path, body) {
       body: JSON.stringify(body),
     });
     if (response.status === 403) {
-      return { error: "This page has expired. Run wa-mcp dashboard again." };
+      return { error: "This page has expired. Run plugboard dashboard again." };
     }
     let reply = {};
     try {
@@ -265,7 +265,7 @@ async function startLink(path, body) {
     }
     return { error: typeof reply.error === "string" ? reply.error : "That didn't work. Try again." };
   } catch {
-    return { error: "The dashboard stopped. Run wa-mcp dashboard again." };
+    return { error: "The dashboard stopped. Run plugboard dashboard again." };
   }
 }
 
@@ -523,12 +523,12 @@ async function checkDaemon() {
     const response = await fetch("/api/daemon", { credentials: "same-origin" });
     if (response.status === 403) {
       closeEvents();
-      show("This page has expired. Run", "down", "wa-mcp dashboard");
+      show("This page has expired. Run", "down", "plugboard dashboard");
       return;
     }
     const body = await response.json();
     if (body.running) {
-      show("Connected to the wa-mcp daemon.", "ok");
+      show("Connected to the Plugboard daemon.", "ok");
       if (!events) {
         openEvents();
         loadAccounts();
@@ -538,11 +538,11 @@ async function checkDaemon() {
       accountCount = 0;
       document.getElementById("accounts").replaceChildren();
       refreshAddButtons();
-      show("The wa-mcp daemon isn't running. Start it with", "down", "wa-mcp install");
+      show("The Plugboard daemon isn't running. Start it with", "down", "plugboard install");
     }
   } catch {
     closeEvents();
-    show("The dashboard stopped. Run", "down", "wa-mcp dashboard");
+    show("The dashboard stopped. Run", "down", "plugboard dashboard");
   }
 }
 
