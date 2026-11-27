@@ -254,6 +254,50 @@ async fn descriptions_mark_content_untrusted() {
 }
 
 #[tokio::test]
+async fn list_accounts_shows_the_owner_description_as_trusted_text() {
+    let r = rig().await;
+    wa_ipc::IpcClient::connect(&r.paths.socket, wa_ipc::Role::Cli)
+        .await
+        .unwrap()
+        .admin(wa_ipc::AdminRequest::SetDescription {
+            label: work(),
+            description: Some("Inbound leads from Instagram ads".to_owned()),
+        })
+        .await
+        .unwrap();
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    let result = call(&c, "list_accounts", json!({})).await;
+    assert_eq!(result.is_error, Some(false));
+    let accounts = json_of(&result);
+    assert_eq!(accounts[0]["label"], "work");
+    assert_eq!(
+        accounts[0]["description"],
+        "Inbound leads from Instagram ads"
+    );
+    assert!(!text(&result).contains("external_untrusted"));
+}
+
+#[tokio::test]
+async fn no_tool_can_change_a_description() {
+    let r = rig().await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    for tool in c.list_all_tools().await.unwrap() {
+        let name = tool.name.to_lowercase();
+        for word in ["describe", "description", "rename", "label"] {
+            assert!(!name.contains(word), "{name}");
+        }
+        if let Some(Value::Object(properties)) = tool.input_schema.get("properties") {
+            for argument in properties.keys() {
+                assert!(
+                    !argument.contains("description"),
+                    "{name} takes a {argument} argument"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn no_grant_returns_connect_instruction() {
     let r = rig().await;
     let c = client(r.socket.clone(), None).await;

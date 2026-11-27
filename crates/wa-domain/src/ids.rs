@@ -14,6 +14,8 @@ pub enum DomainError {
     InvalidFilter,
     #[error("channel filter must name at least one chat or sender")]
     ChannelFilterRequired,
+    #[error("invalid account description")]
+    InvalidDescription,
 }
 
 /// Account label matching `^[a-z0-9][a-z0-9_-]{0,31}$`.
@@ -58,6 +60,50 @@ impl From<AccountLabel> for String {
 impl fmt::Display for AccountLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The longest account description, in characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 280;
+
+/// An owner-written note on what an account is for, such as "Inbound leads
+/// from Instagram ads". One line of 1 to 280 characters after trimming, with
+/// no control or text-direction characters, so it reads the same in a
+/// terminal, on the dashboard, and to an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
+pub struct AccountDescription(String);
+
+impl AccountDescription {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        let text = raw.trim();
+        let clean = !text.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        });
+        let length = text.chars().count();
+        if clean && (1..=MAX_DESCRIPTION_CHARS).contains(&length) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(DomainError::InvalidDescription)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AccountDescription {
+    type Error = DomainError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<AccountDescription> for String {
+    fn from(value: AccountDescription) -> Self {
+        value.0
     }
 }
 

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fmt;
 use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode, Seq};
 
-pub const IPC_VERSION: u32 = 2;
+pub const IPC_VERSION: u32 = 3;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "role")]
@@ -185,6 +185,12 @@ pub enum AdminRequest {
     ListChats {
         account: Option<AccountLabel>,
         query: Option<String>,
+    },
+    /// Sets an account's description, or clears it with `None` or empty text.
+    /// Raw text, so the daemon can refuse bad input with a clear error.
+    SetDescription {
+        label: AccountLabel,
+        description: Option<String>,
     },
     /// Per-account status, linked number, and counts. Never message content.
     Status,

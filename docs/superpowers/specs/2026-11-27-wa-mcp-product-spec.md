@@ -121,20 +121,20 @@ Acceptance criteria:
 - [ ] The card switches to "Connected" within 5 seconds of a successful scan
 - [ ] Linking a fifth number is refused with a clear message
 
-#### P0-6 Show the linked phone number and per-account counts — **Partial**
+#### P0-6 Show the linked phone number and per-account counts — **Done** (real-account check pending)
 
-The `accounts` table has a `phone` column, but it's filled only for pair-code linking. A QR-linked account never records its own number, and `wa-mcp status` prints only label, state, and undecryptable count.
+The daemon stores the account's own number after a QR or pairing-code link, and `wa-mcp status` prints the masked number and counts. The owner's Watch stream reports count changes. Number capture on a real account is still to be checked.
 
-- [ ] After any successful link, the account's own phone number is stored
-- [ ] The daemon exposes per-account counts (chats, groups, messages total, messages received today, last message time) through one IPC call used by both the dashboard and `wa-mcp status`
-- [ ] Counts come from indexed queries and return in under 50 ms with 100,000 stored messages
+- [x] After any successful link, the account's own phone number is stored
+- [x] The daemon exposes per-account counts (chats, groups, messages total, messages received today, last message time) through one IPC call used by both the dashboard and `wa-mcp status`
+- [x] Counts come from indexed queries and return in under 50 ms with 100,000 stored messages
 
 #### P0-7 Account names and descriptions — **Partial**
 
-Each account already has a fixed label (`work`, `personal`) that agents use. It can't be renamed and has no description.
+Each account has a fixed label (`work`, `personal`) that agents use. The owner can describe it with `wa-mcp account describe`; labels can't be renamed yet.
 
-- [ ] An account can have a free-text description of up to 280 characters, set from the CLI or dashboard
-- [ ] `list_accounts` returns the description so agents understand each number's purpose. Descriptions are written by the owner, so they're returned outside `external_untrusted`
+- [x] An account can have a free-text description of up to 280 characters, set from the CLI or dashboard (CLI done; dashboard pending)
+- [x] `list_accounts` returns the description so agents understand each number's purpose. Descriptions are written by the owner, so they're returned outside `external_untrusted`
 - [ ] Renaming a label is owner-only, requires Touch ID, and updates every grant and allowlist entry in one transaction
 
 #### P0-8 Chat aliases — **Not started**
@@ -240,17 +240,17 @@ The daemon is coupled to macOS in three places: Touch ID (`owner_auth.rs`), noti
 | MCP tools for agents (P0-2) | **Done** | 14 tools |
 | Send controls and approval (P0-3) | **Done** | Touch ID, rate limits, audit |
 | Storage, search, sender deletion | **Done** | Covered by the design, not repeated here |
-| Tests | **Done** | 377 passing on 2026-11-27 |
+| Tests | **Done** | 409 passing on 2026-11-27 |
 | Real-account acceptance (P0-10) | **Partial** | 1 number passed. 4 accounts, 72-hour soak, and media remain |
-| Phone number and counts (P0-6) | **Partial** | Phone stored only for pair-code links. No counts exposed |
-| Account names and descriptions (P0-7) | **Partial** | Fixed labels exist. No description or rename |
+| Phone number and counts (P0-6) | **Done** | In `wa-mcp status` and the Watch stream. Real-account check pending |
+| Account names and descriptions (P0-7) | **Partial** | Descriptions done from the CLI. Rename not started |
 | Dashboard (P0-4, P0-5) | **Not started** | |
 | Chat aliases (P0-8) | **Not started** | |
 | Open-source readiness (P0-9) | **Not started** | No README, license, CI, or packaging |
 | Full message contents (P1-1) | **Partial** | Text and media done. Location, contacts, reactions, polls not |
 | Linux (P1-6) | **Not started** | |
 
-**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 3 of 10 P0 requirements are done, 4 are partial, and 3 haven't started. The remaining P0 work is mostly product surface: counts, the dashboard, aliases, and release packaging.
+**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 4 of 10 P0 requirements are done, 3 are partial, and 3 haven't started. The remaining P0 work is mostly product surface: account rename, the dashboard, aliases, and release packaging.
 
 ## 8. Success metrics
 

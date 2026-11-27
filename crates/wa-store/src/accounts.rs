@@ -3,7 +3,7 @@
 use crate::{Store, StoreError};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::fmt;
-use wa_domain::{AccountLabel, AccountStatus, Seq};
+use wa_domain::{AccountDescription, AccountLabel, AccountStatus, Seq};
 
 const MAX_ACCOUNTS: i64 = 4;
 
@@ -33,6 +33,8 @@ pub struct AccountChange {
 pub struct AccountRow {
     pub label: AccountLabel,
     pub phone: Option<String>,
+    /// Written by the owner, never by WhatsApp contacts.
+    pub description: Option<String>,
     pub status: AccountStatus,
     pub last_connected_ms: Option<i64>,
     pub undecryptable: u64,
@@ -43,6 +45,7 @@ impl fmt::Debug for AccountRow {
         f.debug_struct("AccountRow")
             .field("label", &self.label)
             .field("phone", &self.phone.as_ref().map(|_| "<redacted>"))
+            .field("description", &self.description.as_ref().map(|_| "<set>"))
             .field("status", &self.status)
             .field("last_connected_ms", &self.last_connected_ms)
             .field("undecryptable", &self.undecryptable)
@@ -92,7 +95,7 @@ impl Store {
 
     pub fn list_accounts(&self) -> Result<Vec<AccountRow>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT label, phone, status, last_connected_ms, undecryptable
+            "SELECT label, phone, status, last_connected_ms, undecryptable, description
              FROM accounts ORDER BY label",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -102,20 +105,39 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<i64>>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (label, phone, status, last_connected_ms, undecryptable) = row?;
+            let (label, phone, status, last_connected_ms, undecryptable, description) = row?;
             out.push(AccountRow {
                 label: AccountLabel::parse(&label).map_err(|_| StoreError::InvalidState)?,
                 phone,
+                description,
                 status: serde_json::from_str(&status).map_err(|_| StoreError::InvalidState)?,
                 last_connected_ms,
                 undecryptable: u64::try_from(undecryptable).unwrap_or(0),
             });
         }
         Ok(out)
+    }
+
+    /// Sets or, with `None`, clears the description. An unknown label is
+    /// `NotFound`.
+    pub fn set_account_description(
+        &mut self,
+        label: &AccountLabel,
+        description: Option<&AccountDescription>,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE accounts SET description = ?2 WHERE label = ?1",
+            params![label.as_str(), description.map(AccountDescription::as_str)],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
     }
 
     /// Updates the status and appends an `account.status_changed` event in one

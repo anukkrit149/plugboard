@@ -107,6 +107,8 @@ fn connect_warns_about_shell_boundary_and_prints_deny_rules() {
     assert!(text.contains("Edit("));
     assert!(text.contains("Bash(wa-mcp outbox"));
     assert!(text.contains("Bash(wa-mcp allowlist"));
+    // Descriptions reach agents as trusted text, so agents mustn't write them.
+    assert!(text.contains("Bash(wa-mcp account"));
 }
 
 #[test]
@@ -229,6 +231,21 @@ fn status_shows_masked_number_and_counts() {
         "{text}"
     );
     assert!(!text.contains("9876543"), "{text}");
+}
+
+#[test]
+fn status_shows_the_description_on_its_own_line() {
+    let status = json!({ "accounts": [{
+        "label": "sales",
+        "status": { "state": "connected" },
+        "undecryptable": 0,
+        "phone": null,
+        "description": "Inbound leads\u{1b}[2J from ads"
+    }]});
+    assert_eq!(
+        render_status_at(&status, 0),
+        "sales: connected\n  Inbound leads[2J from ads"
+    );
 }
 
 #[test]

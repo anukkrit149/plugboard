@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
-use wa_domain::{AccountLabel, AccountStatus, Grant, RefuseReason, Seq};
+use wa_domain::{
+    AccountDescription, AccountLabel, AccountStatus, Grant, MAX_DESCRIPTION_CHARS, RefuseReason,
+    Seq,
+};
 use wa_ipc::{AdminRequest, BridgeRequest, ErrorCode, IpcError};
 use wa_session::{PairingEvent, SessionError};
 use wa_store::{
@@ -160,6 +163,7 @@ fn subscription_json(info: &SubscriptionInfo) -> Result<Value, IpcError> {
 fn account_json(row: &AccountRow) -> Result<Value, IpcError> {
     Ok(json!({
         "label": row.label.as_str(),
+        "description": row.description,
         "status": to_json(&row.status)?,
         "last_connected_ms": row.last_connected_ms,
         "undecryptable": row.undecryptable,
@@ -987,6 +991,42 @@ impl Service {
         Ok(json!({ "reconnecting": true }))
     }
 
+    /// No Touch ID: a description changes nothing about who can be messaged.
+    /// Empty or blank text clears it.
+    async fn set_description(
+        &self,
+        label: AccountLabel,
+        description: Option<String>,
+    ) -> Result<Value, IpcError> {
+        let description = description
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| AccountDescription::parse(&text))
+            .transpose()
+            .map_err(|_| {
+                IpcError::new(
+                    ErrorCode::Invalid,
+                    format!(
+                        "a description is one line of at most {MAX_DESCRIPTION_CHARS} characters"
+                    ),
+                )
+            })?;
+        let account = label.clone();
+        let row = self
+            .store
+            .call(move |s| {
+                s.set_account_description(&account, description.as_ref())?;
+                s.list_accounts()?
+                    .into_iter()
+                    .find(|row| row.label == account)
+                    .ok_or(StoreError::NotFound)
+            })
+            .await
+            .map_err(store_error)?;
+        self.audit_admin("account.describe", Some(label), None)
+            .await;
+        account_json(&row)
+    }
+
     pub(crate) async fn handle_admin(&self, request: AdminRequest) -> Result<Value, IpcError> {
         let store = &self.store;
         match request {
@@ -1033,6 +1073,9 @@ impl Service {
                     .await
                     .map_err(store_error)?;
                 page_json(&page)
+            }
+            AdminRequest::SetDescription { label, description } => {
+                self.set_description(label, description).await
             }
             AdminRequest::Status => self.status().await,
             AdminRequest::Watch => Err(internal()),

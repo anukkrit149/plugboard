@@ -3,7 +3,7 @@ use rusqlite::types::ValueRef;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use wa_domain::{AccountLabel, AccountStatus, ChatRef, SendMode, Seq};
+use wa_domain::{AccountDescription, AccountLabel, AccountStatus, ChatRef, SendMode, Seq};
 use wa_store::{AuditEntry, Paths, Store, StoreError, StoreHandle};
 
 fn plain_sha256(value: &str) -> String {
@@ -301,7 +301,7 @@ fn every_spec_table_exists_and_migrations_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -313,7 +313,11 @@ fn a_version_one_database_upgrades_in_place() {
     // Roll back to what a v1 build left behind.
     Connection::open(&paths.app_db)
         .unwrap()
-        .execute_batch("DROP INDEX messages_account_ts; PRAGMA user_version = 1;")
+        .execute_batch(
+            "DROP INDEX messages_account_ts;
+             ALTER TABLE accounts DROP COLUMN description;
+             PRAGMA user_version = 1;",
+        )
         .unwrap();
     drop(Store::open(&paths.app_db).unwrap());
     let conn = Connection::open(&paths.app_db).unwrap();
@@ -327,7 +331,59 @@ fn a_version_one_database_upgrades_in_place() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!((index, version), (1, 2));
+    assert_eq!((index, version), (1, 3));
+}
+
+#[test]
+fn a_version_two_database_keeps_its_accounts_and_gains_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path().join("home"));
+    paths.ensure().unwrap();
+    let work = AccountLabel::parse("work").unwrap();
+    let mut store = Store::open(&paths.app_db).unwrap();
+    store.add_account(&work, Some("15551234567")).unwrap();
+    drop(store);
+    // Roll back to what a v2 build left behind.
+    Connection::open(&paths.app_db)
+        .unwrap()
+        .execute_batch("ALTER TABLE accounts DROP COLUMN description; PRAGMA user_version = 2;")
+        .unwrap();
+
+    let mut store = Store::open(&paths.app_db).unwrap();
+    let rows = store.list_accounts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phone.as_deref(), Some("15551234567"));
+    assert_eq!(rows[0].description, None);
+    let text = AccountDescription::parse("Sales line").unwrap();
+    store.set_account_description(&work, Some(&text)).unwrap();
+    assert_eq!(
+        store.list_accounts().unwrap()[0].description.as_deref(),
+        Some("Sales line")
+    );
+}
+
+#[test]
+fn the_database_refuses_an_oversized_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path().join("home"));
+    paths.ensure().unwrap();
+    let mut store = Store::open(&paths.app_db).unwrap();
+    store
+        .add_account(&AccountLabel::parse("work").unwrap(), None)
+        .unwrap();
+    drop(store);
+    let conn = Connection::open(&paths.app_db).unwrap();
+    for bad in ["", &"a".repeat(281)] {
+        assert!(
+            conn.execute(
+                "UPDATE accounts SET description = ?1 WHERE label = 'work'",
+                [bad]
+            )
+            .is_err(),
+            "{} characters",
+            bad.len()
+        );
+    }
 }
 
 #[test]

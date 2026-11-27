@@ -25,7 +25,9 @@ use connect::GRANT_ENV;
 use std::path::PathBuf;
 use std::sync::Arc;
 use wa_daemon::{DaemonDeps, MacNotifier, MacOwnerAuth, SystemClock, run_daemon};
-use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode};
+use wa_domain::{
+    AccountDescription, AccountLabel, ChatRef, EventFilter, MAX_DESCRIPTION_CHARS, SendMode,
+};
 use wa_ipc::{AdminRequest, IpcClient, Role};
 use wa_session::real::RealSessionFactory;
 use wa_store::Paths;
@@ -121,6 +123,16 @@ enum AccountCommand {
         #[arg(long)]
         phone: Option<String>,
     },
+    /// Say what an account is for. Agents see this in `list_accounts`.
+    Describe {
+        label: String,
+        /// One line, up to 280 characters.
+        #[arg(required_unless_present = "clear")]
+        text: Option<String>,
+        /// Remove the description.
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -163,6 +175,19 @@ enum ModeArg {
 fn label(value: &str) -> anyhow::Result<AccountLabel> {
     AccountLabel::parse(value)
         .map_err(|_| anyhow::anyhow!("account labels use lowercase letters, digits, `-`, and `_`"))
+}
+
+fn description(text: Option<String>) -> anyhow::Result<Option<String>> {
+    text.map(|text| {
+        AccountDescription::parse(&text)
+            .map(String::from)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "a description is one line of 1 to {MAX_DESCRIPTION_CHARS} characters"
+                )
+            })
+    })
+    .transpose()
 }
 
 fn labels(values: &[String]) -> anyhow::Result<Vec<AccountLabel>> {
@@ -260,6 +285,31 @@ pub async fn run() -> anyhow::Result<()> {
             )
             .await?;
             println!("Added {name}. Link it with `wa-mcp login {name}`.");
+            Ok(())
+        }
+        Command::Account {
+            command:
+                AccountCommand::Describe {
+                    label: name,
+                    text,
+                    clear,
+                },
+        } => {
+            let description = if clear { None } else { description(text)? };
+            let cleared = description.is_none();
+            admin(
+                &Paths::resolve()?,
+                AdminRequest::SetDescription {
+                    label: label(&name)?,
+                    description,
+                },
+            )
+            .await?;
+            if cleared {
+                println!("Cleared the description of {name}.");
+            } else {
+                println!("Updated the description of {name}.");
+            }
             Ok(())
         }
         Command::Login { label: name, phone } => {

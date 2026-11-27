@@ -184,7 +184,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "List this project's WhatsApp accounts and their connection status.",
+        description = "List this project's WhatsApp accounts, their connection status, and their descriptions. The owner writes each description to say what that number is for, such as which channel or team it serves: use it to pick the right account.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

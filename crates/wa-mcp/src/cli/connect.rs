@@ -67,6 +67,7 @@ pub fn connect_warning(paths: &Paths) -> String {
          Read({rule_path})\n  \
          Edit({rule_path})\n  \
          Bash(wa-mcp outbox *)\n  \
+         Bash(wa-mcp account *)\n  \
          Bash(wa-mcp allowlist *)\n  \
          Bash(wa-mcp mode *)\n  \
          Bash(wa-mcp connect *)\n  \

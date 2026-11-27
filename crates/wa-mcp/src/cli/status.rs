@@ -69,6 +69,9 @@ pub fn render_status_at(status: &Value, now_ms: i64) -> String {
             if let Some(phone) = account["phone"].as_str() {
                 line.push_str(&format!(", {}", mask_phone(phone)));
             }
+            if let Some(description) = account["description"].as_str() {
+                line.push_str(&format!("\n  {}", sanitize(description)));
+            }
             let counts = &account["counts"];
             if counts.is_object() {
                 let n = |key: &str| counts[key].as_u64().unwrap_or(0);
