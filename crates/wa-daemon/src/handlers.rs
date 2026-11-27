@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use wa_domain::{
-    AccountDescription, AccountLabel, AccountStatus, Grant, MAX_DESCRIPTION_CHARS, RefuseReason,
-    Seq,
+    AccountDescription, AccountLabel, AccountStatus, ChatAlias, ChatRef, EventFilter, Grant,
+    MAX_ALIAS_CHARS, MAX_DESCRIPTION_CHARS, RefuseReason, Seq,
 };
 use wa_ipc::{AdminRequest, BridgeRequest, ErrorCode, IpcError};
 use wa_session::{PairingEvent, SessionError};
 use wa_store::{
-    AccountCounts, AccountRow, EventBatch, Page, Paths, StoreError, StoreHandle, SubscriptionInfo,
+    AccountCounts, AccountRow, ChatAliasRow, EventBatch, Page, Paths, StoreError, StoreHandle,
+    SubscriptionInfo,
 };
 
 const LINK_LIMIT: usize = 3;
@@ -74,6 +75,52 @@ fn invalid(message: &str) -> IpcError {
     IpcError::new(ErrorCode::Invalid, message)
 }
 
+fn unknown_alias() -> IpcError {
+    IpcError::new(
+        ErrorCode::UnknownAlias,
+        "no alias with that name on this account",
+    )
+}
+
+fn parse_alias(raw: &str) -> Result<ChatAlias, IpcError> {
+    ChatAlias::parse(raw.trim()).map_err(|_| {
+        IpcError::new(
+            ErrorCode::Invalid,
+            format!(
+                "an alias uses lowercase letters, digits, and hyphens, 1 to {MAX_ALIAS_CHARS} \
+                 characters, starting with a letter"
+            ),
+        )
+    })
+}
+
+/// The owner's view of an alias. The chat name comes from WhatsApp, so it
+/// stays under `external_untrusted`.
+fn alias_json(row: &ChatAliasRow) -> Value {
+    json!({
+        "account": row.account.as_str(),
+        "alias": row.alias.as_str(),
+        "chat": row.chat,
+        "is_group": row.is_group,
+        "created_ms": row.created_ms,
+        "external_untrusted": { "chat_name": row.chat_name },
+    })
+}
+
+/// The account a bare alias in a filter belongs to: the filter's only
+/// account, or else the grant's only account.
+fn filter_default_account(filter: &EventFilter, granted: &[AccountLabel]) -> Option<AccountLabel> {
+    let only = |accounts: &[AccountLabel]| match accounts {
+        [one] => Some(one.clone()),
+        _ => None,
+    };
+    filter
+        .accounts
+        .as_deref()
+        .and_then(only)
+        .or_else(|| only(granted))
+}
+
 fn store_error(e: StoreError) -> IpcError {
     match e {
         StoreError::NotFound => IpcError::new(ErrorCode::NotFound, "not found"),
@@ -88,6 +135,14 @@ fn store_error(e: StoreError) -> IpcError {
         StoreError::InvalidAck => invalid("ack_through is outside the delivered range"),
         StoreError::InvalidState => invalid("the request is not valid in the current state"),
         StoreError::TooManyAccounts => invalid("at most four accounts are supported"),
+        StoreError::AliasTaken => invalid("that alias is already in use on this account"),
+        StoreError::ChatAlreadyAliased => invalid(
+            "that chat already has an alias on this account. Remove it first to use a new name.",
+        ),
+        StoreError::ChatNotSeen => invalid(
+            "only chats wa-mcp has already seen can have an alias. Run `wa-mcp chats` to find one.",
+        ),
+        StoreError::UnknownAlias => unknown_alias(),
         StoreError::Sqlite(_) | StoreError::Io(_) => internal(),
     }
 }
@@ -282,6 +337,69 @@ impl Service {
             .map_err(store_error)
     }
 
+    /// Turns an alias into the chat it names; any other reference passes
+    /// through. With `granted`, the alias's account must be in the grant, and
+    /// that is checked before any lookup, so an alias on another account fails
+    /// exactly like any out-of-grant account and reveals nothing about it.
+    async fn resolve_chat(
+        &self,
+        granted: Option<&[AccountLabel]>,
+        account: &AccountLabel,
+        chat: ChatRef,
+    ) -> Result<ChatRef, IpcError> {
+        let ChatRef::Alias {
+            account: named,
+            alias,
+        } = chat
+        else {
+            return Ok(chat);
+        };
+        let target = named.unwrap_or_else(|| account.clone());
+        if let Some(granted) = granted
+            && (!granted.contains(account) || !granted.contains(&target))
+        {
+            return Err(store_error(StoreError::AccountNotGranted));
+        }
+        if target != *account {
+            return Err(invalid("the alias belongs to a different account"));
+        }
+        let found = self
+            .store
+            .call(move |s| s.resolve_chat_alias(&target, &alias))
+            .await
+            .map_err(store_error)?;
+        found.map(ChatRef::Jid).ok_or_else(unknown_alias)
+    }
+
+    /// Resolves every alias in a filter's chats and senders, so a stored
+    /// filter only ever names chats.
+    async fn resolve_filter(
+        &self,
+        granted: &[AccountLabel],
+        mut filter: EventFilter,
+    ) -> Result<EventFilter, IpcError> {
+        let default = filter_default_account(&filter, granted);
+        for refs in [&mut filter.chats, &mut filter.senders]
+            .into_iter()
+            .flatten()
+        {
+            for slot in refs.iter_mut() {
+                let ChatRef::Alias { account, .. } = slot else {
+                    continue;
+                };
+                let target = account.clone().or_else(|| default.clone()).ok_or_else(|| {
+                    invalid(
+                        "write each alias as account/alias when more than one account is possible",
+                    )
+                })?;
+                *slot = self
+                    .resolve_chat(Some(granted), &target, slot.clone())
+                    .await?;
+            }
+        }
+        Ok(filter)
+    }
+
     pub(crate) async fn handle_bridge(
         &self,
         token: Option<&str>,
@@ -349,6 +467,7 @@ impl Service {
                 limit,
                 cursor,
             } => {
+                let chat = self.resolve_chat(Some(&g.accounts), &account, chat).await?;
                 let page = store
                     .call(move |s| {
                         s.get_messages(
@@ -369,6 +488,30 @@ impl Service {
                 chat,
                 limit,
             } => {
+                let (account, chat) = match chat {
+                    Some(ChatRef::Alias {
+                        account: named,
+                        alias,
+                    }) => {
+                        let target = named
+                            .clone()
+                            .or_else(|| account.clone())
+                            .or_else(|| match g.accounts.as_slice() {
+                                [one] => Some(one.clone()),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                invalid("name the account, or write the alias as account/alias")
+                            })?;
+                        let alias = ChatRef::Alias {
+                            account: named,
+                            alias,
+                        };
+                        let chat = self.resolve_chat(Some(&g.accounts), &target, alias).await?;
+                        (Some(target), Some(chat))
+                    }
+                    other => (account, other),
+                };
                 let found = store
                     .call(move |s| {
                         s.search_messages(
@@ -384,6 +527,9 @@ impl Service {
                 to_json(&found)
             }
             BridgeRequest::GetContact { account, contact } => {
+                let contact = self
+                    .resolve_chat(Some(&g.accounts), &account, contact)
+                    .await?;
                 let found = store
                     .call(move |s| s.get_contact(&g, &account, &contact))
                     .await
@@ -394,8 +540,12 @@ impl Service {
                 account,
                 chat,
                 message_id,
-            } => self.download_media(g, account, chat, message_id).await,
+            } => {
+                let chat = self.resolve_chat(Some(&g.accounts), &account, chat).await?;
+                self.download_media(g, account, chat, message_id).await
+            }
             BridgeRequest::CreateSubscription { name, filter } => {
+                let filter = self.resolve_filter(&g.accounts, filter).await?;
                 let info = store
                     .call(move |s| s.create_subscription(&g, &name, filter))
                     .await
@@ -475,6 +625,27 @@ impl Service {
                 chat,
                 text,
             } => {
+                // An alias on an account outside the grant goes to the gate
+                // unresolved, which refuses and audits it like any other
+                // out-of-grant send.
+                let named = match &chat {
+                    ChatRef::Alias {
+                        account: Some(named),
+                        ..
+                    } => named.clone(),
+                    _ => account.clone(),
+                };
+                let refused = [&account, &named]
+                    .into_iter()
+                    .find(|label| !g.accounts.contains(label))
+                    .cloned();
+                let (account, chat) = match refused {
+                    Some(outside) => (outside, chat),
+                    None => {
+                        let chat = self.resolve_chat(Some(&g.accounts), &account, chat).await?;
+                        (account, chat)
+                    }
+                };
                 let result = self
                     .gate
                     .submit(&g, &account, &chat, &text)
@@ -1027,6 +1198,85 @@ impl Service {
         account_json(&row)
     }
 
+    /// No Touch ID for alias changes: they never change who can be messaged,
+    /// and they leave the send mode and allowlist untouched. Audit rows hold the
+    /// account and a hash of the chat, never the alias, chat ID, or name.
+    async fn alias_add(
+        &self,
+        account: AccountLabel,
+        alias: String,
+        chat: ChatRef,
+    ) -> Result<Value, IpcError> {
+        let alias = parse_alias(&alias)?;
+        if chat.is_alias() {
+            return Err(invalid(
+                "point an alias at a phone number or chat ID, not at another alias",
+            ));
+        }
+        let (label, now) = (account.clone(), self.clock.now_ms());
+        let row = self
+            .store
+            .call(move |s| s.add_chat_alias(&label, &alias, &chat, now))
+            .await
+            .map_err(store_error)?;
+        self.audit_chat("alias.add", account, row.chat.clone())
+            .await;
+        Ok(alias_json(&row))
+    }
+
+    async fn alias_rename(
+        &self,
+        account: AccountLabel,
+        alias: String,
+        new_alias: String,
+    ) -> Result<Value, IpcError> {
+        let (from, to) = (parse_alias(&alias)?, parse_alias(&new_alias)?);
+        let label = account.clone();
+        let row = self
+            .store
+            .call(move |s| s.rename_chat_alias(&label, &from, &to))
+            .await
+            .map_err(store_error)?;
+        self.audit_chat("alias.rename", account, row.chat.clone())
+            .await;
+        Ok(alias_json(&row))
+    }
+
+    async fn alias_remove(&self, account: AccountLabel, alias: String) -> Result<Value, IpcError> {
+        let alias = parse_alias(&alias)?;
+        let label = account.clone();
+        let chat = self
+            .store
+            .call(move |s| s.remove_chat_alias(&label, &alias))
+            .await
+            .map_err(store_error)?;
+        self.audit_chat("alias.remove", account, chat).await;
+        Ok(json!({ "removed": true }))
+    }
+
+    /// An owner change that concerns one chat: the chat is stored as a hash.
+    async fn audit_chat(&self, action: &'static str, account: AccountLabel, chat: String) {
+        let now = self.clock.now_ms();
+        let written = self
+            .store
+            .call(move |s| {
+                let chat_hash = Some(s.audit_hash(&chat)?);
+                s.audit(wa_store::AuditEntry {
+                    ts_ms: now,
+                    action: action.to_owned(),
+                    account: Some(account),
+                    grant_id: None,
+                    chat_hash,
+                    text_hash: None,
+                    outcome: "ok".to_owned(),
+                })
+            })
+            .await;
+        if written.is_err() {
+            tracing::error!("could not write an audit record");
+        }
+    }
+
     pub(crate) async fn handle_admin(&self, request: AdminRequest) -> Result<Value, IpcError> {
         let store = &self.store;
         match request {
@@ -1077,6 +1327,24 @@ impl Service {
             AdminRequest::SetDescription { label, description } => {
                 self.set_description(label, description).await
             }
+            AdminRequest::AliasAdd {
+                account,
+                alias,
+                chat,
+            } => self.alias_add(account, alias, chat).await,
+            AdminRequest::AliasRename {
+                account,
+                alias,
+                new_alias,
+            } => self.alias_rename(account, alias, new_alias).await,
+            AdminRequest::AliasRemove { account, alias } => self.alias_remove(account, alias).await,
+            AdminRequest::AliasList { account } => {
+                let rows = store
+                    .call(move |s| s.list_chat_aliases(account.as_ref()))
+                    .await
+                    .map_err(store_error)?;
+                Ok(Value::Array(rows.iter().map(alias_json).collect()))
+            }
             AdminRequest::Status => self.status().await,
             AdminRequest::Watch => Err(internal()),
             AdminRequest::OutboxList => {
@@ -1117,6 +1385,7 @@ impl Service {
                 Ok(json!({ "updated": true }))
             }
             AdminRequest::AllowlistAdd { account, chat } => {
+                let chat = self.resolve_chat(None, &account, chat).await?;
                 self.confirm_owner("allow agents to message a WhatsApp chat")
                     .await?;
                 let label = account.clone();
@@ -1128,6 +1397,7 @@ impl Service {
                 Ok(json!({ "updated": true }))
             }
             AdminRequest::AllowlistRemove { account, chat } => {
+                let chat = self.resolve_chat(None, &account, chat).await?;
                 let label = account.clone();
                 let removed = store
                     .call(move |s| s.allowlist_remove(&account, &chat))
@@ -1141,11 +1411,13 @@ impl Service {
                 name,
                 filter,
             } => {
+                let grant = store
+                    .call(move |s| s.grant_for_project(&project)?.ok_or(StoreError::NotFound))
+                    .await
+                    .map_err(store_error)?;
+                let filter = self.resolve_filter(&grant.accounts, filter).await?;
                 let info = store
-                    .call(move |s| {
-                        let grant = s.grant_for_project(&project)?.ok_or(StoreError::NotFound)?;
-                        s.create_subscription(&grant, &name, filter)
-                    })
+                    .call(move |s| s.create_subscription(&grant, &name, filter))
                     .await
                     .map_err(store_error)?;
                 subscription_json(&info)

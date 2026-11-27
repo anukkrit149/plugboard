@@ -107,6 +107,7 @@ fn connect_warns_about_shell_boundary_and_prints_deny_rules() {
     assert!(text.contains("Edit("));
     assert!(text.contains("Bash(wa-mcp outbox"));
     assert!(text.contains("Bash(wa-mcp allowlist"));
+    assert!(text.contains("Bash(wa-mcp alias *)"));
     // Descriptions reach agents as trusted text, so agents mustn't write them.
     assert!(text.contains("Bash(wa-mcp account"));
     // The dashboard holds owner power, and `--no-open` prints its sign-in link.

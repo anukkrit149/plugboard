@@ -12,6 +12,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_account_stats.sql"),
     include_str!("../migrations/003_account_descriptions.sql"),
+    include_str!("../migrations/004_chat_aliases.sql"),
 ];
 
 /// The `app.db` handle. Single-writer: wrap it in a `StoreHandle` to share it.

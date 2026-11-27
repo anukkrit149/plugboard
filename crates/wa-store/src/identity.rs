@@ -181,6 +181,17 @@ fn link(
         "UPDATE chats SET canonical_jid = ?3 WHERE account = ?1 AND canonical_jid = ?2",
         params![account, lid, phone],
     )?;
+    // An alias follows its chat to the phone-number ID. If the phone-number
+    // chat already had its own alias, that one stays and the LID chat's alias
+    // is dropped, so a chat keeps one name and the merge never fails.
+    conn.execute(
+        "UPDATE OR IGNORE chat_aliases SET chat = ?3 WHERE account = ?1 AND chat = ?2",
+        params![account, lid, phone],
+    )?;
+    conn.execute(
+        "DELETE FROM chat_aliases WHERE account = ?1 AND chat = ?2",
+        params![account, lid],
+    )?;
     Ok(report)
 }
 

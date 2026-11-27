@@ -7,7 +7,10 @@ mod policy;
 mod status;
 
 pub use event::{EventFacts, EventFilter, EventRecord, EventType};
-pub use ids::{AccountDescription, AccountLabel, ChatRef, DomainError, MAX_DESCRIPTION_CHARS, Seq};
+pub use ids::{
+    AccountDescription, AccountLabel, ChatAlias, ChatRef, DomainError, MAX_ALIAS_CHARS,
+    MAX_DESCRIPTION_CHARS, Seq,
+};
 pub use message::{
     ChatView, ContentState, ExternalContent, IncomingMessage, MediaMeta, MessageKind, MessageView,
     Mutation, Origin, SessionInput,
