@@ -2,6 +2,14 @@
 name = "wa-mcp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# whatsapp-rust is a git dependency, which crates.io does not accept.
+publish = false
+description = "Connect a WhatsApp number to coding agents over MCP, with local send controls"
+readme = "../../README.md"
+keywords = ["whatsapp", "mcp", "claude", "agent", "cli"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 wa-daemon = { path = "../wa-daemon" }

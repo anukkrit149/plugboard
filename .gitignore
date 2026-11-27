@@ -6,3 +6,4 @@ target/
 *.db-shm
 .env
 .mcp.json
+.DS_Store

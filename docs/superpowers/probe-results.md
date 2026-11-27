@@ -2,7 +2,7 @@
 
 All four mechanisms were tested with the owner present on 2026-11-23. All pass, with one implementation change: notifications must use `/usr/bin/osascript`, because `mac-notification-sys` reported success without showing anything.
 
-Root: `/Users/anukkrit/Desktop/Codes/personal/whatsapp-browser`
+Root: `<repo>`
 
 Binaries (debug builds):
 
@@ -26,7 +26,7 @@ Touch ID, `~/Library/LaunchAgents/com.wa-mcp.probe-touchid.plist`:
   <key>Label</key><string>com.wa-mcp.probe-touchid</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/anukkrit/Desktop/Codes/personal/whatsapp-browser/probes/touchid/target/debug/probe-touchid</string>
+    <string><repo>/probes/touchid/target/debug/probe-touchid</string>
     <string>/tmp/wa-mcp-touchid.log</string>
   </array>
   <key>RunAtLoad</key><false/>
@@ -45,7 +45,7 @@ Notification, `~/Library/LaunchAgents/com.wa-mcp.probe-notify.plist`:
   <key>Label</key><string>com.wa-mcp.probe-notify</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/anukkrit/Desktop/Codes/personal/whatsapp-browser/probes/notify/target/debug/probe-notify</string>
+    <string><repo>/probes/notify/target/debug/probe-notify</string>
   </array>
   <key>RunAtLoad</key><false/>
   <key>StandardOutPath</key><string>/tmp/wa-mcp-notify.out</string>
@@ -93,7 +93,7 @@ Expected: the owner sees a notification titled `wa-mcp probe` in both cases.
 
 ```sh
 # a) from a terminal
-/Users/anukkrit/Desktop/Codes/personal/whatsapp-browser/probes/notify/target/debug/probe-notify
+<repo>/probes/notify/target/debug/probe-notify
 
 # b) from a launchd agent
 UID_=$(id -u)
@@ -118,9 +118,9 @@ Result: `mac-notification-sys` FAILED from both contexts. It reported `sent`, bu
 Expected: in the interactive session, Claude responds to the `<channel>` event within about 5 seconds of startup.
 
 ```sh
-cd /Users/anukkrit/Desktop/Codes/personal/whatsapp-browser
+cd <repo>
 claude mcp add --scope local wa-probe -e WA_MCP_GRANT=probe-token -- \
-  /Users/anukkrit/Desktop/Codes/personal/whatsapp-browser/probes/channel/target/debug/probe-channel
+  <repo>/probes/channel/target/debug/probe-channel
 claude --dangerously-load-development-channels server:wa-probe
 ```
 
@@ -131,7 +131,7 @@ Result: PASS. The owner confirmed the interactive Claude Code session reacted to
 Expected: the grep finds nothing.
 
 ```sh
-cd /Users/anukkrit/Desktop/Codes/personal/whatsapp-browser
+cd <repo>
 grep -r probe-token . --exclude-dir=target --exclude-dir=.git --exclude-dir=docs --exclude-dir=.superpowers
 # cleanup (after probes 3 and 4)
 claude mcp remove --scope local wa-probe
