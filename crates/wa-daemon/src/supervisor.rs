@@ -399,19 +399,52 @@ impl Supervisor {
             .await
             .map_err(DaemonError::Store)?;
         for row in rows {
-            match row.status {
-                AccountStatus::Unlinked
-                | AccountStatus::LoggedOut
-                | AccountStatus::Linking
-                | AccountStatus::Replaced
-                | AccountStatus::Outdated => {}
-                AccountStatus::TempBanned { until_ms } => {
-                    self.spawn(&row.label, Some(until_ms));
-                }
-                _ => self.spawn(&row.label, None),
-            }
+            self.start_for_status(&row.label, &row.status);
         }
         Ok(())
+    }
+
+    /// Starts an account the way daemon startup would for this status.
+    pub fn start_for_status(&self, label: &AccountLabel, status: &AccountStatus) {
+        match status {
+            AccountStatus::Unlinked
+            | AccountStatus::LoggedOut
+            | AccountStatus::Linking
+            | AccountStatus::Replaced
+            | AccountStatus::Outdated => {}
+            AccountStatus::TempBanned { until_ms } => self.spawn(label, Some(*until_ms)),
+            _ => self.spawn(label, None),
+        }
+    }
+
+    /// Whether the account's session task is still running.
+    pub fn is_running(&self, label: &AccountLabel) -> bool {
+        self.inner
+            .slots
+            .lock()
+            .expect("slots lock")
+            .get(label.as_str())
+            .and_then(|slot| slot.task.as_ref())
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Drops everything held for a stopped account, so a renamed account
+    /// leaves nothing behind under its old label. Call `stop` first.
+    pub fn forget(&self, label: &AccountLabel) {
+        let slot = self
+            .inner
+            .slots
+            .lock()
+            .expect("slots lock")
+            .remove(label.as_str());
+        if let Some(mut slot) = slot {
+            if let Some(watchdog) = slot.watchdog.take() {
+                watchdog.abort();
+            }
+            if let Some(task) = slot.task.take() {
+                task.abort();
+            }
+        }
     }
 
     /// Starts an account. Does nothing if it is already running.

@@ -102,6 +102,12 @@ impl SendGate {
         Ok(interrupted)
     }
 
+    /// Carries an account's recent sends over to its new label, so a rename
+    /// doesn't reset its rate limits.
+    pub async fn rename_account(&self, from: &AccountLabel, to: &AccountLabel) {
+        self.limiter.lock().await.rename_account(from, to);
+    }
+
     /// The live session, if the account can send right now.
     fn connected_session(
         &self,

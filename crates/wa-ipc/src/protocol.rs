@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fmt;
 use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode, Seq};
 
-pub const IPC_VERSION: u32 = 4;
+pub const IPC_VERSION: u32 = 5;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "role")]
@@ -178,6 +178,14 @@ pub enum AdminRequest {
     },
     Disconnect {
         project: String,
+    },
+    /// Renames an account (Touch ID). Everything stored under the old label
+    /// follows the new one, including grants, so connected projects keep
+    /// working. `to` is raw text, so the daemon can refuse bad input with a
+    /// clear error.
+    RenameAccount {
+        from: AccountLabel,
+        to: String,
     },
     /// Restarts an account stopped as replaced or outdated.
     Reconnect {

@@ -1,6 +1,7 @@
 //! Proof that the owner is present, required for privileged actions.
 
 use async_trait::async_trait;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -22,6 +23,7 @@ pub trait OwnerAuth: Send + Sync {
 pub struct FakeOwnerAuth {
     allowed: AtomicBool,
     calls: AtomicUsize,
+    reasons: Mutex<Vec<String>>,
 }
 
 impl FakeOwnerAuth {
@@ -29,6 +31,7 @@ impl FakeOwnerAuth {
         Self {
             allowed: AtomicBool::new(true),
             calls: AtomicUsize::new(0),
+            reasons: Mutex::default(),
         }
     }
 
@@ -36,6 +39,7 @@ impl FakeOwnerAuth {
         Self {
             allowed: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            reasons: Mutex::default(),
         }
     }
 
@@ -46,12 +50,21 @@ impl FakeOwnerAuth {
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// The text of every prompt shown so far, oldest first.
+    pub fn reasons(&self) -> Vec<String> {
+        self.reasons.lock().expect("reasons lock").clone()
+    }
 }
 
 #[async_trait]
 impl OwnerAuth for FakeOwnerAuth {
-    async fn confirm(&self, _reason: &str) -> Result<(), AuthError> {
+    async fn confirm(&self, reason: &str) -> Result<(), AuthError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.reasons
+            .lock()
+            .expect("reasons lock")
+            .push(reason.to_owned());
         if self.allowed.load(Ordering::SeqCst) {
             Ok(())
         } else {
