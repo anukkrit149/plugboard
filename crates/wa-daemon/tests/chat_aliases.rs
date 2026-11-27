@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use wa_daemon::{DaemonDeps, DaemonServer, FakeOwnerAuth, RecordingNotifier, SystemClock};
 use wa_domain::{
-    AccountLabel, AccountStatus, ChatRef, EventFilter, IncomingMessage, MessageKind, Mutation,
-    Origin, SendMode, SessionInput,
+    AccountLabel, AccountStatus, ChatRef, EventFilter, IncomingMessage, MediaMeta, MessageKind,
+    Mutation, Origin, SendMode, SessionInput,
 };
 use wa_ipc::{AdminRequest, BridgeRequest, ErrorCode, IpcClient, IpcError, Role};
 use wa_session::{FakeSession, FakeSessionFactory};
@@ -63,6 +63,21 @@ fn seed(account: AccountLabel, chat: &str, sender: &str, id: &str) -> SessionInp
 /// Action, account, chat hash, and text hash.
 type AuditRow = (String, Option<String>, Option<String>, Option<String>);
 
+/// A received photo in the `PEER` chat on `work`.
+fn photo() -> SessionInput {
+    let SessionInput::Message(mut message) = seed(work(), PEER, PEER, "photo") else {
+        unreachable!()
+    };
+    message.kind = MessageKind::Image;
+    message.text = None;
+    message.media = Some(MediaMeta {
+        mime: "image/jpeg".to_owned(),
+        size: 3,
+        media_ref: vec![1],
+    });
+    SessionInput::Message(message)
+}
+
 struct Rig {
     _dir: tempfile::TempDir,
     paths: Paths,
@@ -83,6 +98,10 @@ impl Rig {
     /// allowlist mode with only `PEER` allowlisted. Touch ID always refuses,
     /// so any alias request that asked for it would fail.
     async fn start() -> Self {
+        Self::start_with(FakeOwnerAuth::deny()).await
+    }
+
+    async fn start_with(auth: FakeOwnerAuth) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("wa")
             .tempdir_in("/tmp")
@@ -97,6 +116,7 @@ impl Rig {
         }
         let batch = [
             seed(work(), PEER, PEER, "p1"),
+            photo(),
             seed(work(), GROUP, PEER, "g1"),
             SessionInput::Mutation(Mutation::ChatName {
                 account: work(),
@@ -112,7 +132,7 @@ impl Rig {
         let (_, token) = s.create_grant("/project", &[work()], true).unwrap();
         drop(s);
         let factory = Arc::new(FakeSessionFactory::default());
-        let auth = Arc::new(FakeOwnerAuth::deny());
+        let auth = Arc::new(auth);
         let deps = DaemonDeps {
             paths: paths.clone(),
             factory: factory.clone(),
@@ -614,4 +634,127 @@ async fn agents_cannot_manage_aliases() {
         assert_eq!(refused.code, ErrorCode::Forbidden);
     }
     assert_eq!(rig.list(None).await, [format!("work/lead -> {PEER}")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_contact_and_media_resolve_an_alias() {
+    let rig = Rig::start().await;
+    rig.add(work(), "lead", PEER).await.unwrap();
+    let mut bridge = rig.bridge().await;
+
+    let found = bridge
+        .bridge(BridgeRequest::SearchMessages {
+            query: "hello".to_owned(),
+            account: None,
+            chat: Some(chat("lead")),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let found = found.as_array().unwrap();
+    assert!(!found.is_empty());
+    assert!(
+        found.iter().all(|message| message["chat"] == PEER),
+        "{found:?}"
+    );
+    let outside = bridge
+        .bridge(BridgeRequest::SearchMessages {
+            query: "hello".to_owned(),
+            account: None,
+            chat: Some(chat("other/inbox")),
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(outside.code, ErrorCode::AccountNotGranted);
+
+    let contact = bridge
+        .bridge(BridgeRequest::GetContact {
+            account: work(),
+            contact: chat("work/lead"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(contact["jid"], PEER);
+
+    rig.fake().script_media(vec![1, 2, 3]);
+    let media = bridge
+        .bridge(BridgeRequest::DownloadMedia {
+            account: work(),
+            chat: chat("lead"),
+            message_id: "photo".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(media["mime"], "image/jpeg");
+    assert_eq!(rig.fake().downloads(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_allowlist_stores_the_chat_an_alias_names() {
+    let rig = Rig::start_with(FakeOwnerAuth::allow()).await;
+    rig.add(work(), "team", GROUP).await.unwrap();
+    let before = rig.policies();
+
+    rig.owner(AdminRequest::AllowlistAdd {
+        account: work(),
+        chat: chat("team"),
+    })
+    .await
+    .unwrap();
+    let entries: Vec<String> = rig
+        .policies()
+        .into_iter()
+        .filter(|(_, kind, ..)| kind == "allow")
+        .map(|(_, _, entry, _)| entry)
+        .collect();
+    assert!(entries.contains(&GROUP.to_owned()), "{entries:?}");
+    assert!(!entries.iter().any(|entry| entry.contains("team")));
+    assert_eq!(rig.send(work(), "team").await.unwrap()["state"], "sent");
+
+    // Removing the alias leaves the allowlist entry; removing the entry
+    // through the alias restores the original policy.
+    rig.remove(work(), "team").await.unwrap();
+    rig.add(work(), "team", GROUP).await.unwrap();
+    let removed = rig
+        .owner(AdminRequest::AllowlistRemove {
+            account: work(),
+            chat: chat("work/team"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed["removed"], true);
+    assert_eq!(rig.policies(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_alias_is_refused_before_touch_id() {
+    let rig = Rig::start().await;
+    let refused = rig
+        .owner(AdminRequest::AllowlistAdd {
+            account: work(),
+            chat: chat("nobody"),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::UnknownAlias);
+    assert_eq!(rig.auth.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_subscription_filter_resolves_aliases() {
+    let rig = Rig::start().await;
+    rig.add(work(), "lead", PEER).await.unwrap();
+    let created = rig
+        .owner(AdminRequest::SubscriptionAdd {
+            project: "/project".to_owned(),
+            name: "leads".to_owned(),
+            filter: EventFilter {
+                senders: Some(vec![chat("work/lead")]),
+                ..EventFilter::default()
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(created["filter"]["senders"][0], PEER);
 }

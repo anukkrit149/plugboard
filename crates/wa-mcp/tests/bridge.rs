@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use wa_daemon::{DaemonDeps, DaemonServer, FakeOwnerAuth, RecordingNotifier, SystemClock};
-use wa_domain::{AccountLabel, AccountStatus, IncomingMessage, MessageKind, Origin, SessionInput};
+use wa_domain::{
+    AccountLabel, AccountStatus, ChatRef, IncomingMessage, MessageKind, Origin, SendMode,
+    SessionInput,
+};
+use wa_ipc::{AdminRequest, IpcClient, Role};
 use wa_mcp::bridge::serve_on;
 use wa_session::{FakeSession, FakeSessionFactory};
 use wa_store::{Paths, Store};
@@ -82,6 +86,12 @@ impl Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(|_| {}).await
+}
+
+/// `work` is granted to the project. `setup` runs on the store before the
+/// daemon starts.
+async fn rig_with(setup: impl FnOnce(&mut Store)) -> Rig {
     let dir = tempfile::Builder::new()
         .prefix("wa")
         .tempdir_in("/tmp")
@@ -93,6 +103,7 @@ async fn rig() -> Rig {
     s.set_account_status(&work(), &AccountStatus::Connected, 1)
         .unwrap();
     let (_, token) = s.create_grant("/project", &[work()], true).unwrap();
+    setup(&mut s);
     drop(s);
     let mut rig = Rig {
         socket: paths.socket.clone(),
@@ -278,20 +289,22 @@ async fn list_accounts_shows_the_owner_description_as_trusted_text() {
 }
 
 #[tokio::test]
-async fn no_tool_can_change_a_description() {
+async fn no_tool_can_change_a_description_or_an_alias() {
     let r = rig().await;
     let c = client(r.socket.clone(), Some(r.token.clone())).await;
     for tool in c.list_all_tools().await.unwrap() {
         let name = tool.name.to_lowercase();
-        for word in ["describe", "description", "rename", "label"] {
+        for word in ["describe", "description", "rename", "label", "alias"] {
             assert!(!name.contains(word), "{name}");
         }
         if let Some(Value::Object(properties)) = tool.input_schema.get("properties") {
             for argument in properties.keys() {
-                assert!(
-                    !argument.contains("description"),
-                    "{name} takes a {argument} argument"
-                );
+                for word in ["description", "alias"] {
+                    assert!(
+                        !argument.contains(word),
+                        "{name} takes a {argument} argument"
+                    );
+                }
             }
         }
     }
@@ -431,4 +444,253 @@ async fn injected_message_cannot_trigger_admin() {
     }
     assert_eq!(r.auth.calls(), 0);
     assert!(r.fake().sent().is_empty());
+}
+
+const GROUP: &str = "120363000000@g.us";
+
+fn other() -> AccountLabel {
+    AccountLabel::parse("other").unwrap()
+}
+
+fn seen(account: AccountLabel, chat: &str, id: &str) -> SessionInput {
+    SessionInput::Message(IncomingMessage {
+        account,
+        chat: chat.to_owned(),
+        chat_alt: None,
+        sender: PN.to_owned(),
+        sender_alt: None,
+        id: id.to_owned(),
+        ts_ms: 1,
+        from_me: false,
+        is_group: chat.ends_with("@g.us"),
+        display_name: None,
+        kind: MessageKind::Text,
+        text: Some("hello".to_owned()),
+        quoted_id: None,
+        media: None,
+        origin: Origin::History,
+        ephemeral_secs: None,
+    })
+}
+
+/// `work` sends in allowlist mode with only `PN` allowlisted, and has seen
+/// `PN` and `GROUP`. `other` is outside the grant and has seen `PN`. The owner
+/// has named `work/lead` (PN), `work/team` (GROUP), and `other/inbox` (PN).
+async fn alias_rig() -> Rig {
+    let r = rig_with(|s| {
+        s.add_account(&other(), None).unwrap();
+        s.set_account_status(&other(), &AccountStatus::Connected, 1)
+            .unwrap();
+        let batch = [
+            seen(work(), PN, "p"),
+            seen(work(), GROUP, "g"),
+            seen(other(), PN, "o"),
+        ];
+        s.ingest_batch(&batch, 1).unwrap();
+        s.set_send_mode(&work(), SendMode::Allowlist).unwrap();
+        s.allowlist_add(&work(), &ChatRef::parse(PN).unwrap())
+            .unwrap();
+    })
+    .await;
+    let mut owner = IpcClient::connect(&r.paths.socket, Role::Cli)
+        .await
+        .unwrap();
+    for (account, alias, chat) in [
+        (work(), "lead", PN),
+        (work(), "team", GROUP),
+        (other(), "inbox", PN),
+    ] {
+        owner
+            .admin(AdminRequest::AliasAdd {
+                account,
+                alias: alias.to_owned(),
+                chat: ChatRef::parse(chat).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    r
+}
+
+#[tokio::test]
+async fn list_chats_shows_each_alias_as_owner_text() {
+    let r = alias_rig().await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    let result = call(&c, "list_chats", json!({})).await;
+    assert_eq!(result.is_error, Some(false));
+    let page = json_of(&result);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{page}");
+    let alias_of = |jid: &str| {
+        let item = items.iter().find(|item| item["jid"] == jid).unwrap();
+        assert!(item["external_untrusted"].get("alias").is_none());
+        item["alias"].clone()
+    };
+    assert_eq!(alias_of(PN), "lead");
+    assert_eq!(alias_of(GROUP), "team");
+    // `other/inbox` is outside the grant, so it never shows up.
+    assert!(!text(&result).contains("inbox"));
+}
+
+#[tokio::test]
+async fn a_chat_without_an_alias_lists_a_null_alias() {
+    let r = rig_with(|s| {
+        s.ingest_batch(&[seen(work(), PN, "p")], 1).unwrap();
+    })
+    .await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    let page = json_of(&call(&c, "list_chats", json!({})).await);
+    assert_eq!(page["items"][0]["jid"], PN);
+    assert_eq!(page["items"][0]["alias"], Value::Null);
+}
+
+#[tokio::test]
+async fn send_read_and_subscribe_through_an_alias() {
+    let r = alias_rig().await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+
+    let held = json_of(
+        &call(
+            &c,
+            "send_message",
+            json!({ "account": "work", "chat": "team", "text": "hi team" }),
+        )
+        .await,
+    );
+    assert_eq!(held["state"], "pending");
+    let sent = json_of(
+        &call(
+            &c,
+            "send_message",
+            json!({ "account": "work", "chat": "work/lead", "text": "hi" }),
+        )
+        .await,
+    );
+    assert_eq!(sent["state"], "sent");
+    let to: Vec<String> = r.fake().sent().into_iter().map(|(jid, _)| jid).collect();
+    assert_eq!(to, [PN]);
+
+    let page = json_of(
+        &call(
+            &c,
+            "get_messages",
+            json!({ "account": "work", "chat": "lead" }),
+        )
+        .await,
+    );
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["id"] == "p"),
+        "{page}"
+    );
+
+    let created = call(
+        &c,
+        "create_subscription",
+        json!({ "name": "leads", "filter": { "chats": ["work/lead"] } }),
+    )
+    .await;
+    assert_eq!(created.is_error, Some(false), "{}", text(&created));
+    r.fake().deliver(vec![hostile()]).await.unwrap();
+    let batch = json_of(
+        &call(
+            &c,
+            "wait_for_events",
+            json!({ "subscription": "leads", "timeout_seconds": 2 }),
+        )
+        .await,
+    );
+    assert_eq!(batch["events"][0]["message"]["id"], "hostile");
+}
+
+#[tokio::test]
+async fn an_unknown_alias_is_a_clear_tool_error() {
+    let r = alias_rig().await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    for (tool, args) in [
+        (
+            "send_message",
+            json!({ "account": "work", "chat": "nobody", "text": "hi" }),
+        ),
+        (
+            "get_messages",
+            json!({ "account": "work", "chat": "work/nobody" }),
+        ),
+        (
+            "create_subscription",
+            json!({ "name": "ghosts", "filter": { "chats": ["nobody"] } }),
+        ),
+    ] {
+        let result = call(&c, tool, args).await;
+        assert_eq!(result.is_error, Some(true), "{tool}");
+        let error = &json_of(&result)["error"];
+        assert_eq!(error["code"], "unknown_alias", "{tool}");
+        assert!(
+            error["message"].as_str().unwrap().contains("alias"),
+            "{tool}"
+        );
+    }
+    assert!(r.fake().sent().is_empty());
+}
+
+#[tokio::test]
+async fn an_alias_on_another_account_is_refused_like_that_account() {
+    let r = alias_rig().await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    let send = |account: &'static str, chat: &'static str| {
+        let c = &c;
+        async move {
+            text(
+                &call(
+                    c,
+                    "send_message",
+                    json!({ "account": account, "chat": chat, "text": "hi" }),
+                )
+                .await,
+            )
+        }
+    };
+    let plain = send("other", PN).await;
+    assert!(plain.contains("account_not_granted"), "{plain}");
+    assert_eq!(send("work", "other/inbox").await, plain);
+    assert_eq!(send("work", "other/nobody").await, plain);
+    assert_eq!(send("other", "inbox").await, plain);
+
+    let read = |account: &'static str, chat: &'static str| {
+        let c = &c;
+        async move {
+            text(
+                &call(
+                    c,
+                    "get_messages",
+                    json!({ "account": account, "chat": chat }),
+                )
+                .await,
+            )
+        }
+    };
+    let plain_read = read("other", PN).await;
+    assert!(plain_read.contains("account_not_granted"), "{plain_read}");
+    assert_eq!(read("work", "other/inbox").await, plain_read);
+    assert!(r.fake().sent().is_empty());
+}
+
+#[tokio::test]
+async fn chat_taking_tools_say_they_accept_aliases() {
+    let r = rig().await;
+    let c = client(r.socket.clone(), Some(r.token.clone())).await;
+    let tools = c.list_all_tools().await.unwrap();
+    for name in [
+        "list_chats",
+        "get_messages",
+        "send_message",
+        "create_subscription",
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        let description = tool.description.as_ref().unwrap();
+        assert!(description.contains("account/alias"), "{name}");
+    }
 }
