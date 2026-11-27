@@ -129,19 +129,19 @@ The daemon stores the account's own number after a QR or pairing-code link, and 
 - [x] The daemon exposes per-account counts (chats, groups, messages total, messages received today, last message time) through one IPC call used by both the dashboard and `wa-mcp status`
 - [x] Counts come from indexed queries and return in under 50 ms with 100,000 stored messages
 
-#### P0-7 Account names and descriptions — **Partial** (CLI done; editing on the dashboard pending)
+#### P0-7 Account names and descriptions — **Done** (real-account check pending)
 
 Each account has a fixed label (`work`, `personal`) that agents use. The owner can describe it with `plugboard account describe` and rename it with `plugboard account rename` (Touch ID).
 
-- [x] An account can have a free-text description of up to 280 characters, set from the CLI or dashboard (CLI done; dashboard pending)
+- [x] An account can have a free-text description of up to 280 characters, set from the CLI or dashboard
 - [x] `list_accounts` returns the description so agents understand each number's purpose. Descriptions are written by the owner, so they're returned outside `external_untrusted`
 - [x] Renaming a label is owner-only, requires Touch ID, and updates every grant and allowlist entry in one transaction (also subscriptions, aliases, outbox, and stored messages)
 
-#### P0-8 Chat aliases — **Partial** (store, daemon, CLI, and MCP tools done; dashboard editing pending)
+#### P0-8 Chat aliases — **Done** (real-account check pending)
 
 An alias is an owner-chosen name for one chat or group on one account, written as `<account>/<alias>`, for example `sales/lead-ravi` or `support/vip-group`.
 
-- [x] The owner can create, rename, and delete aliases from the CLI (`wa-mcp alias add sales/lead-ravi <chat>`) and the dashboard (CLI done; dashboard pending)
+- [x] The owner can create, rename, and delete aliases from the CLI (`wa-mcp alias add sales/lead-ravi <chat>`) and the dashboard
 - [x] Aliases are unique per account. A duplicate is refused
 - [x] `send_message`, `get_messages`, and subscription filters accept an alias anywhere they accept a chat
 - [x] `list_chats` returns each chat's alias when it has one
@@ -149,15 +149,15 @@ An alias is an owner-chosen name for one chat or group on one account, written a
 - [x] Creating an alias never allowlists the chat. Allowlisting stays a separate Touch ID action, and the allowlist stores the chat, not the alias, so renaming an alias can't change what agents may send to
 - [x] Agents can't create, change, or delete aliases. There's no MCP tool for it
 
-#### P0-9 Open-source readiness — **Partial** (no public remote yet, so CI hasn't run)
+#### P0-9 Open-source readiness — **Partial** (public repo created, nothing pushed yet, so CI hasn't run)
 
-The repository has a BSD 2-Clause license, a README, and a CI workflow. It has no public remote yet. The README calls the project Plugboard; the command and crates are still `wa-mcp` until the rename lands.
+The repository has a BSD 2-Clause license, a README, a changelog, and CI and release workflows. The public repository is https://github.com/anukkrit149/plugboard; nothing is pushed yet. The command is `plugboard`; the crates keep their `wa-` names.
 
 - [x] A license is chosen and added (see open question Q1): BSD 2-Clause
 - [x] The README covers what the tool is, the terms-of-service risk, install, link, connect, the security boundary, and a 5-minute quick start
 - [x] `cargo install` or a Homebrew tap installs a working binary (`cargo install --path crates/wa-mcp`; install from Git needs the public remote)
 - [x] CI runs `cargo test`, `clippy`, and `fmt` on every pull request (workflow written; first run waits for the public remote)
-- [ ] The README and `install` both state the known limits: unofficial library, ban risk, macOS-first, and the shell-access security boundary
+- [x] The README and `install` both state the known limits: unofficial library, ban risk, macOS-first, and the shell-access security boundary
 
 #### P0-10 Finish the v1 acceptance gates — **Partial**
 
@@ -240,17 +240,17 @@ The daemon is coupled to macOS in three places: Touch ID (`owner_auth.rs`), noti
 | MCP tools for agents (P0-2) | **Done** | 14 tools |
 | Send controls and approval (P0-3) | **Done** | Touch ID, rate limits, audit |
 | Storage, search, sender deletion | **Done** | Covered by the design, not repeated here |
-| Tests | **Done** | 498 passing on 2026-11-27 |
+| Tests | **Done** | 510 passing on 2026-11-27 |
 | Real-account acceptance (P0-10) | **Partial** | 1 number passed. 4 accounts, 72-hour soak, and media remain |
 | Phone number and counts (P0-6) | **Done** | In `wa-mcp status` and the Watch stream. Real-account check pending |
-| Account names and descriptions (P0-7) | **Partial** | Descriptions and Touch ID rename done from the CLI. Dashboard editing pending |
-| Dashboard (P0-4, P0-5) | **Done** | Account cards, live counts, and linking by QR or pairing code. Editing descriptions and aliases on the page is pending. Real-account check pending |
-| Chat aliases (P0-8) | **Partial** | Store, daemon, `plugboard alias`, and the MCP tools done. Dashboard editing pending |
+| Account names and descriptions (P0-7) | **Done** | Descriptions and Touch ID rename, from the CLI and the dashboard. Real-account check pending |
+| Dashboard (P0-4, P0-5) | **Done** | Account cards, live counts, linking by QR or pairing code, and editing descriptions, labels, and aliases. Real-account check pending |
+| Chat aliases (P0-8) | **Done** | Store, daemon, `plugboard alias`, the MCP tools, and the dashboard. Real-account check pending |
 | Open-source readiness (P0-9) | **Partial** | BSD 2-Clause license, README, CI workflow, crate metadata. No public remote yet |
 | Full message contents (P1-1) | **Partial** | Text and media done. Location, contacts, reactions, polls not |
 | Linux (P1-6) | **Not started** | |
 
-**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 6 of 10 P0 requirements are done and 4 are partial. What remains: editing descriptions, labels, and aliases on the dashboard, a public remote, and the real-account acceptance runs.
+**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 8 of 10 P0 requirements are done and 2 are partial. What remains: pushing to the public repo and a green CI run, the real-number checklist for v0.1.0 (`docs/release/real-number-checklist.md`), and the 4-number and 72-hour runs for v1.0.
 
 ## 8. Success metrics
 
