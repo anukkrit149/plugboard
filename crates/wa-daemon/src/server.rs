@@ -43,38 +43,42 @@ fn finish(result: Result<serde_json::Value, IpcError>) -> ResponseBody {
     }
 }
 
+/// Streams login progress. A client that hangs up ends the login at once, so
+/// a closed dashboard tab or a stopped `wa-mcp login` gives the account back
+/// instead of holding it until the login times out.
 async fn stream_login(
     stream: &mut UnixStream,
     service: &Arc<Service>,
     id: u64,
     request: AdminRequest,
 ) -> Result<(), FrameError> {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(8);
     let worker = Arc::clone(service);
     let task = tokio::spawn(async move { worker.login(request, tx).await });
-    while let Some(event) = rx.recv().await {
-        if let Err(e) = send(stream, id, ResponseBody::Event(event)).await {
-            // Dropping the receiver tells the login task the client has gone.
-            drop(rx);
-            let _ = task.await;
-            return Err(e);
-        }
-    }
-    let result = task.await.unwrap_or_else(|_| Err(internal()));
-    send(stream, id, finish(result)).await
+    relay(stream, id, rx, task).await
 }
 
-/// Streams Watch notices until the client hangs up or the daemon stops. The
-/// client sends nothing more on this connection, so any readable byte or EOF
-/// ends the stream.
+/// Streams Watch notices until the client hangs up or the daemon stops.
 async fn stream_watch(
     stream: &mut UnixStream,
     service: &Arc<Service>,
     id: u64,
 ) -> Result<(), FrameError> {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
     let worker = Arc::clone(service);
     let task = tokio::spawn(async move { worker.watch(tx).await });
+    relay(stream, id, rx, task).await
+}
+
+/// Sends a streaming request's events, then its result. The client sends
+/// nothing more on this connection while it waits, so any readable byte or
+/// EOF means it has gone. Dropping the receiver then tells the task.
+async fn relay(
+    stream: &mut UnixStream,
+    id: u64,
+    mut rx: mpsc::Receiver<serde_json::Value>,
+    task: tokio::task::JoinHandle<Result<serde_json::Value, IpcError>>,
+) -> Result<(), FrameError> {
     loop {
         tokio::select! {
             event = rx.recv() => match event {

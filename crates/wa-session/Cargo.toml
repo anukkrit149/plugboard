@@ -2,6 +2,10 @@
 name = "wa-session"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# whatsapp-rust is a git dependency, which crates.io does not accept.
+publish = false
 
 [features]
 fake = []

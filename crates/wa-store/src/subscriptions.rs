@@ -7,7 +7,8 @@ use crate::queries::{RESPONSE_BUDGET, clamp_limit, encoded_len, message_view, sc
 use crate::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wa_domain::{
-    AccountLabel, AccountStatus, EventFacts, EventFilter, EventRecord, EventType, Grant, Seq,
+    AccountLabel, AccountStatus, ChatRef, EventFacts, EventFilter, EventRecord, EventType, Grant,
+    Seq,
 };
 
 const LEASE_MS: i64 = 90_000;
@@ -221,7 +222,13 @@ impl Store {
         name: &str,
         filter: EventFilter,
     ) -> Result<SubscriptionInfo, StoreError> {
-        if !valid_name(name) || filter.validate().is_err() {
+        // Aliases are resolved by the daemon; a stored filter names chats only.
+        let unresolved = [&filter.chats, &filter.senders]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(ChatRef::is_alias);
+        if !valid_name(name) || filter.validate().is_err() || unresolved {
             return Err(StoreError::InvalidState);
         }
         if let Some(accounts) = &filter.accounts

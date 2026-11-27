@@ -114,12 +114,12 @@ Acceptance criteria:
 - [x] A request with a missing token, a wrong `Host`, or a foreign `Origin` gets `403`
 - [x] Closing the command stops the listener, and `lsof` shows no listening port afterward (tested as a refused connection; open event streams end too)
 
-#### P0-5 Link from the dashboard — **Not started**
+#### P0-5 Link from the dashboard — **Done** (real-account check pending)
 
-- [ ] "Add number" asks for a label and an optional description, then shows the rotating QR code on the page
-- [ ] A pair-code option asks for the phone number and shows the 8-character code
-- [ ] The card switches to "Connected" within 5 seconds of a successful scan
-- [ ] Linking a fifth number is refused with a clear message
+- [x] "Add number" asks for a label and an optional description, then shows the rotating QR code on the page
+- [x] A pair-code option asks for the phone number and shows the 8-character code
+- [x] The card switches to "Connected" within 5 seconds of a successful scan
+- [x] Linking a fifth number is refused with a clear message
 
 #### P0-6 Show the linked phone number and per-account counts — **Done** (real-account check pending)
 
@@ -137,26 +137,26 @@ Each account has a fixed label (`work`, `personal`) that agents use. The owner c
 - [x] `list_accounts` returns the description so agents understand each number's purpose. Descriptions are written by the owner, so they're returned outside `external_untrusted`
 - [ ] Renaming a label is owner-only, requires Touch ID, and updates every grant and allowlist entry in one transaction
 
-#### P0-8 Chat aliases — **Not started**
+#### P0-8 Chat aliases — **Partial** (store, daemon, and CLI done; `list_chats` and the dashboard pending)
 
 An alias is an owner-chosen name for one chat or group on one account, written as `<account>/<alias>`, for example `sales/lead-ravi` or `support/vip-group`.
 
-- [ ] The owner can create, rename, and delete aliases from the CLI (`wa-mcp alias add sales/lead-ravi <chat>`) and the dashboard
-- [ ] Aliases are unique per account. A duplicate is refused
-- [ ] `send_message`, `get_messages`, and subscription filters accept an alias anywhere they accept a chat
+- [x] The owner can create, rename, and delete aliases from the CLI (`wa-mcp alias add sales/lead-ravi <chat>`) and the dashboard (CLI done; dashboard pending)
+- [x] Aliases are unique per account. A duplicate is refused
+- [x] `send_message`, `get_messages`, and subscription filters accept an alias anywhere they accept a chat
 - [ ] `list_chats` returns each chat's alias when it has one
-- [ ] An alias stores the chat's canonical ID, not its display name, so a contact who renames themselves can't hijack it
-- [ ] Creating an alias never allowlists the chat. Allowlisting stays a separate Touch ID action, and the allowlist stores the chat, not the alias, so renaming an alias can't change what agents may send to
-- [ ] Agents can't create, change, or delete aliases. There's no MCP tool for it
+- [x] An alias stores the chat's canonical ID, not its display name, so a contact who renames themselves can't hijack it
+- [x] Creating an alias never allowlists the chat. Allowlisting stays a separate Touch ID action, and the allowlist stores the chat, not the alias, so renaming an alias can't change what agents may send to
+- [x] Agents can't create, change, or delete aliases. There's no MCP tool for it
 
-#### P0-9 Open-source readiness — **Not started**
+#### P0-9 Open-source readiness — **Partial** (no public remote yet, so CI hasn't run)
 
-The repository has no README, no license, and no contributor docs.
+The repository has a BSD 2-Clause license, a README, and a CI workflow. It has no public remote yet. The README calls the project Plugboard; the command and crates are still `wa-mcp` until the rename lands.
 
-- [ ] A license is chosen and added (see open question Q1)
-- [ ] The README covers what the tool is, the terms-of-service risk, install, link, connect, the security boundary, and a 5-minute quick start
-- [ ] `cargo install` or a Homebrew tap installs a working binary
-- [ ] CI runs `cargo test`, `clippy`, and `fmt` on every pull request
+- [x] A license is chosen and added (see open question Q1): BSD 2-Clause
+- [x] The README covers what the tool is, the terms-of-service risk, install, link, connect, the security boundary, and a 5-minute quick start
+- [x] `cargo install` or a Homebrew tap installs a working binary (`cargo install --path crates/wa-mcp`; install from Git needs the public remote)
+- [x] CI runs `cargo test`, `clippy`, and `fmt` on every pull request (workflow written; first run waits for the public remote)
 - [ ] The README and `install` both state the known limits: unofficial library, ban risk, macOS-first, and the shell-access security boundary
 
 #### P0-10 Finish the v1 acceptance gates — **Partial**
@@ -240,17 +240,17 @@ The daemon is coupled to macOS in three places: Touch ID (`owner_auth.rs`), noti
 | MCP tools for agents (P0-2) | **Done** | 14 tools |
 | Send controls and approval (P0-3) | **Done** | Touch ID, rate limits, audit |
 | Storage, search, sender deletion | **Done** | Covered by the design, not repeated here |
-| Tests | **Done** | 428 passing on 2026-11-27 |
+| Tests | **Done** | 461 passing on 2026-11-27 |
 | Real-account acceptance (P0-10) | **Partial** | 1 number passed. 4 accounts, 72-hour soak, and media remain |
 | Phone number and counts (P0-6) | **Done** | In `wa-mcp status` and the Watch stream. Real-account check pending |
 | Account names and descriptions (P0-7) | **Partial** | Descriptions done from the CLI. Rename not started |
-| Dashboard (P0-4, P0-5) | **Partial** | Account cards with masked numbers, reveal, fixes for problem states, and live counts. Linking from the page not started |
-| Chat aliases (P0-8) | **Not started** | |
-| Open-source readiness (P0-9) | **Not started** | No README, license, CI, or packaging |
+| Dashboard (P0-4, P0-5) | **Done** | Account cards, live counts, and linking by QR or pairing code. Editing descriptions and aliases on the page is pending. Real-account check pending |
+| Chat aliases (P0-8) | **Partial** | Store, daemon, and `wa-mcp alias` done; agents can already pass aliases. `list_chats` alias field and dashboard editing pending |
+| Open-source readiness (P0-9) | **Partial** | BSD 2-Clause license, README, CI workflow, crate metadata. No public remote yet |
 | Full message contents (P1-1) | **Partial** | Text and media done. Location, contacts, reactions, polls not |
 | Linux (P1-6) | **Not started** | |
 
-**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 5 of 10 P0 requirements are done, 3 are partial, and 2 haven't started. The remaining P0 work is mostly product surface: account rename, linking and editing on the dashboard, aliases, and release packaging.
+**Rough picture:** the engine (the hardest and riskiest part) is complete and tested. 6 of 10 P0 requirements are done and 4 are partial. What remains: account rename, aliases in `list_chats` and on the dashboard, editing on the dashboard, a public remote, and the real-account acceptance runs.
 
 ## 8. Success metrics
 

@@ -102,7 +102,8 @@ fn phone_forms_normalize() {
 #[test]
 fn chat_ref_rejects_junk_and_keeps_jids() {
     assert!(ChatRef::parse("").is_err());
-    assert!(ChatRef::parse("abc123").is_err());
+    assert!(ChatRef::parse("Abc123").is_err());
+    assert!(ChatRef::parse("1abc").is_err());
     assert!(ChatRef::parse("+").is_err());
     assert!(ChatRef::parse("@lid").is_err());
     assert_eq!(
@@ -119,7 +120,7 @@ fn chat_ref_wire_form_is_a_string_and_validates() {
         serde_json::from_str::<ChatRef>("\"15551234567\"").unwrap(),
         phone
     );
-    assert!(serde_json::from_str::<ChatRef>("\"abc\"").is_err());
+    assert!(serde_json::from_str::<ChatRef>("\"a b\"").is_err());
 }
 
 #[test]
@@ -326,4 +327,87 @@ fn identifier_schemas_are_plain_strings() {
         let json = serde_json::to_value(&schema).unwrap();
         assert_eq!(json["type"], "string", "{json}");
     }
+}
+
+#[test]
+fn chat_alias_text_rules() {
+    for good in ["a", "lead-ravi", "vip2", "a-1-b", &"a".repeat(32)] {
+        assert_eq!(ChatAlias::parse(good).unwrap().as_str(), good);
+    }
+    for bad in [
+        "",
+        "1lead",
+        "-lead",
+        "Lead",
+        "lead_ravi",
+        "lead ravi",
+        "lead.ravi",
+        "lead/ravi",
+        "léad",
+        &"a".repeat(33),
+    ] {
+        assert_eq!(
+            ChatAlias::parse(bad),
+            Err(DomainError::InvalidAlias),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn chat_ref_reads_aliases_after_jids_and_numbers() {
+    assert_eq!(
+        ChatRef::parse("lead-ravi").unwrap(),
+        ChatRef::Alias {
+            account: None,
+            alias: ChatAlias::parse("lead-ravi").unwrap(),
+        }
+    );
+    assert_eq!(
+        ChatRef::parse("sales/lead-ravi").unwrap(),
+        ChatRef::Alias {
+            account: Some(label("sales")),
+            alias: ChatAlias::parse("lead-ravi").unwrap(),
+        }
+    );
+    // Numbers and JIDs keep their meaning.
+    assert!(matches!(
+        ChatRef::parse("+1 555 0100").unwrap(),
+        ChatRef::Phone(_)
+    ));
+    assert!(matches!(
+        ChatRef::parse("120363@g.us").unwrap(),
+        ChatRef::Jid(_)
+    ));
+    assert!(matches!(
+        ChatRef::parse("lead@lid").unwrap(),
+        ChatRef::Jid(_)
+    ));
+    for bad in [
+        "sales/",
+        "/lead",
+        "Sales/lead",
+        "sales/Lead",
+        "a/b/c",
+        "sales/1x",
+    ] {
+        assert!(ChatRef::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn alias_refs_round_trip_and_never_match_a_chat() {
+    for raw in ["lead-ravi", "sales/lead-ravi"] {
+        let parsed = ChatRef::parse(raw).unwrap();
+        assert!(parsed.is_alias());
+        let wire = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(wire, format!("\"{raw}\""));
+        assert_eq!(serde_json::from_str::<ChatRef>(&wire).unwrap(), parsed);
+        assert!(!parsed.matches_alias(raw));
+        assert!(!parsed.matches_alias("lead-ravi"));
+    }
+    // A filter naming an unresolved alias matches nothing.
+    let facts = facts_with_chat_aliases(&["lead-ravi"]);
+    assert!(!filter_chat("lead-ravi").matches(&facts));
+    assert!(!format!("{:?}", ChatRef::parse("sales/lead-ravi").unwrap()).contains("ravi"));
 }

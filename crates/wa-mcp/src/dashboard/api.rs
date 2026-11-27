@@ -23,13 +23,13 @@ use wa_domain::AccountLabel;
 use wa_ipc::{AdminRequest, IpcClient, Role};
 
 /// How long a request waits on the daemon before giving up.
-const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Events waiting for a slow page. Each one only says "something changed",
 /// so dropping extras loses nothing.
 const EVENT_BUFFER: usize = 16;
 
-fn daemon_down() -> Response {
+pub(super) fn daemon_down() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({ "error": "The wa-mcp daemon isn't running." })),
@@ -46,7 +46,7 @@ fn no_number() -> Response {
 }
 
 /// The accounts in the daemon's Status reply, as the owner sees them.
-async fn status(shared: &Shared) -> Result<Vec<Value>, Response> {
+pub(super) async fn status(shared: &Shared) -> Result<Vec<Value>, Response> {
     let ask = async {
         let mut client = IpcClient::connect(&shared.socket, Role::Cli).await.ok()?;
         client.admin(AdminRequest::Status).await.ok()
