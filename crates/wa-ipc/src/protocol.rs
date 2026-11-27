@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fmt;
 use wa_domain::{AccountLabel, ChatRef, EventFilter, SendMode, Seq};
 
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "role")]
@@ -186,7 +186,11 @@ pub enum AdminRequest {
         account: Option<AccountLabel>,
         query: Option<String>,
     },
+    /// Per-account status, linked number, and counts. Never message content.
     Status,
+    /// Streams `account.status_changed` and `account.counts_changed` notices
+    /// until the client disconnects. Metadata only: no text, names, or IDs.
+    Watch,
     OutboxList,
     OutboxApprove {
         id: i64,

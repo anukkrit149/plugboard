@@ -18,7 +18,7 @@ mod queries;
 mod schema;
 mod subscriptions;
 
-pub use accounts::AccountRow;
+pub use accounts::{AccountChange, AccountCounts, AccountRow};
 pub use audit::AuditEntry;
 pub use deletion::SweepReport;
 pub use handle::StoreHandle;

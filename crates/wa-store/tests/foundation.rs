@@ -286,6 +286,8 @@ fn every_spec_table_exists_and_migrations_are_idempotent() {
         "policies",
         "outbox",
         "audit_log",
+        // 002: index for per-account counts
+        "messages_account_ts",
     ] {
         let n: i64 = conn
             .query_row(
@@ -299,7 +301,33 @@ fn every_spec_table_exists_and_migrations_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn a_version_one_database_upgrades_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path().join("home"));
+    paths.ensure().unwrap();
+    drop(Store::open(&paths.app_db).unwrap());
+    // Roll back to what a v1 build left behind.
+    Connection::open(&paths.app_db)
+        .unwrap()
+        .execute_batch("DROP INDEX messages_account_ts; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(Store::open(&paths.app_db).unwrap());
+    let conn = Connection::open(&paths.app_db).unwrap();
+    let index: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'messages_account_ts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((index, version), (1, 2));
 }
 
 #[test]

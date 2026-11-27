@@ -8,7 +8,10 @@ use std::path::Path;
 
 /// Each entry is applied once, in order. `PRAGMA user_version` records how
 /// many have run. Only ever append.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    include_str!("../migrations/002_account_stats.sql"),
+];
 
 /// The `app.db` handle. Single-writer: wrap it in a `StoreHandle` to share it.
 pub struct Store {

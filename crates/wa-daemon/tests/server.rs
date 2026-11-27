@@ -392,13 +392,14 @@ async fn connect_returns_token_once_and_scopes_it() {
     assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
 }
 
+/// The owner's status shows the linked number (product spec P0-6), but never a
+/// grant token. Agents never see the number.
 #[tokio::test]
-async fn status_never_exposes_phone_or_token() {
+async fn status_never_exposes_token_and_agents_never_see_phone() {
     let r = rig().await;
     let status = r.cli().await.admin(AdminRequest::Status).await.unwrap();
     let text = status.to_string();
     assert!(text.contains("work"));
-    assert!(!text.contains("15551234567"));
     assert!(!text.contains(&r.token));
     let accounts = r
         .bridge()

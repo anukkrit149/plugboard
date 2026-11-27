@@ -7,7 +7,7 @@ pub mod real;
 mod traits;
 
 #[cfg(feature = "fake")]
-pub use fake::{FakeSession, FakeSessionFactory};
+pub use fake::{FAKE_OWN_JID, FakeSession, FakeSessionFactory};
 pub use traits::{
     PairingEvent, SendFailure, SentMessage, SessionError, SessionExit, SessionFactory, SessionSink,
     SinkError, WhatsAppSession,

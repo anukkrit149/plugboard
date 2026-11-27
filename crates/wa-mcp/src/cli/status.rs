@@ -15,8 +15,41 @@ pub fn sanitize(text: &str) -> String {
         .collect()
 }
 
+/// Shows the first two and last three digits, so the owner can tell numbers
+/// apart without the whole number sitting on screen.
+pub fn mask_phone(digits: &str) -> String {
+    let digits: Vec<char> = digits.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 7 {
+        return "+".to_owned() + &"\u{2022}".repeat(digits.len().max(1));
+    }
+    let head: String = digits[..2].iter().collect();
+    let tail: String = digits[digits.len() - 3..].iter().collect();
+    format!("+{head}{}{tail}", "\u{2022}".repeat(digits.len() - 5))
+}
+
+fn ago(delta_ms: i64) -> String {
+    let minutes = delta_ms.max(0) / 60_000;
+    match minutes {
+        0 => "just now".to_owned(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        _ => format!("{} d ago", minutes / 1440),
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// Prints only known fields, so a new field can't leak by accident.
 pub fn render_status(status: &Value) -> String {
+    render_status_at(status, now_ms())
+}
+
+/// `render_status` with a fixed clock, for tests.
+pub fn render_status_at(status: &Value, now_ms: i64) -> String {
     let Some(accounts) = status["accounts"].as_array() else {
         return "No accounts.".to_owned();
     };
@@ -32,6 +65,23 @@ pub fn render_status(status: &Value) -> String {
             let mut line = format!("{label}: {state}");
             if let Some(until) = account["status"]["until_ms"].as_i64() {
                 line.push_str(&format!(" (until {until} ms since epoch)"));
+            }
+            if let Some(phone) = account["phone"].as_str() {
+                line.push_str(&format!(", {}", mask_phone(phone)));
+            }
+            let counts = &account["counts"];
+            if counts.is_object() {
+                let n = |key: &str| counts[key].as_u64().unwrap_or(0);
+                line.push_str(&format!(
+                    "\n  {} chats ({} groups), {} messages, {} received today",
+                    n("chats"),
+                    n("groups"),
+                    n("messages"),
+                    n("received_today"),
+                ));
+                if let Some(last) = counts["last_message_ms"].as_i64() {
+                    line.push_str(&format!(", last {}", ago(now_ms - last)));
+                }
             }
             if undecryptable > 0 {
                 line.push_str(&format!(", {undecryptable} undecryptable"));

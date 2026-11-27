@@ -15,6 +15,9 @@ const READ_BATCH: u32 = 100;
 /// older seq still wakes waiters because merges can retype an existing event.
 pub struct EventBus {
     tx: watch::Sender<Seq>,
+    /// Bumped after every message commit, even one that appends no event,
+    /// such as history sync. Only the owner's Watch stream listens.
+    touched: watch::Sender<u64>,
 }
 
 impl Default for EventBus {
@@ -27,7 +30,17 @@ impl EventBus {
     pub fn new() -> Self {
         Self {
             tx: watch::channel(Seq(0)).0,
+            touched: watch::channel(0).0,
         }
+    }
+
+    /// Signals that stored messages changed, with or without new events.
+    pub fn touch(&self) {
+        self.touched.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub fn touches(&self) -> watch::Receiver<u64> {
+        self.touched.subscribe()
     }
 
     pub fn publish(&self, seq: Seq) {
@@ -52,6 +65,16 @@ pub struct EventRouter {
 impl EventRouter {
     pub fn new(store: StoreHandle, bus: Arc<EventBus>, clock: Arc<dyn Clock>) -> Self {
         Self { store, bus, clock }
+    }
+
+    /// Wakes whenever the event log changes.
+    pub fn changes(&self) -> watch::Receiver<Seq> {
+        self.bus.subscribe()
+    }
+
+    /// Wakes whenever stored messages change, including history sync.
+    pub fn touches(&self) -> watch::Receiver<u64> {
+        self.bus.touches()
     }
 
     async fn read(

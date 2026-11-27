@@ -67,6 +67,7 @@ impl SessionSink for IngestSink {
         if let Some(seq) = outcome.latest_seq {
             self.bus.publish(seq);
         }
+        self.bus.touch();
         delete_files(outcome.purged_media).await;
         Ok(())
     }

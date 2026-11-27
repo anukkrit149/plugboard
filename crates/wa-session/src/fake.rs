@@ -27,7 +27,12 @@ struct Inner {
     panic_next: AtomicBool,
     fail_download: AtomicBool,
     downloads: AtomicUsize,
+    /// `None` means the default fake number. `Some(None)` means not known yet.
+    own_jid: Mutex<Option<Option<String>>>,
 }
+
+/// The number the fake session reports as its own unless a test changes it.
+pub const FAKE_OWN_JID: &str = "15550000000@s.whatsapp.net";
 
 #[derive(Clone, Default)]
 pub struct FakeSession {
@@ -37,6 +42,12 @@ pub struct FakeSession {
 impl FakeSession {
     fn sink(&self) -> Option<Arc<dyn SessionSink>> {
         self.inner.sink.lock().expect("sink lock").clone()
+    }
+
+    /// Sets the JID this session reports as its own. `None` means the session
+    /// doesn't know it yet, as just after a link.
+    pub fn set_own_jid(&self, jid: Option<&str>) {
+        *self.inner.own_jid.lock().expect("own jid lock") = Some(jid.map(str::to_owned));
     }
 
     /// Waits until `run` has attached a sink.
@@ -198,7 +209,10 @@ impl WhatsAppSession for FakeSession {
     }
 
     fn own_jid(&self, _chat: &str) -> Option<String> {
-        Some("15550000000@s.whatsapp.net".to_owned())
+        match self.inner.own_jid.lock().expect("own jid lock").clone() {
+            Some(set) => set,
+            None => Some(FAKE_OWN_JID.to_owned()),
+        }
     }
 }
 

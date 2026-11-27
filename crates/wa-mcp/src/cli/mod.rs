@@ -16,7 +16,7 @@ pub use install::{
 };
 pub use logging::{file_subscriber, log_level};
 pub use outbox::{allowlist_removed_message, allowlist_warning, render_chats, render_outbox};
-pub use status::{render_status, sanitize};
+pub use status::{mask_phone, render_status, render_status_at, sanitize};
 
 use crate::bridge::{serve_channel_stdio, serve_stdio};
 use anyhow::{Context, bail};

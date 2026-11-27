@@ -7,7 +7,7 @@ use wa_ipc::{AdminRequest, BridgeRequest, IpcClient, Role};
 use wa_mcp::cli::{
     DoctorFacts, InstallEnv, RecordingRunner, allowlist_warning, channel_command, connect_command,
     connect_warning, doctor_report, file_subscriber, install, plist, print_snippet, render_status,
-    sanitize, uninstall,
+    render_status_at, sanitize, uninstall,
 };
 use wa_session::FakeSessionFactory;
 use wa_store::{Paths, Store};
@@ -199,6 +199,47 @@ fn status_never_prints_token() {
     assert!(text.contains("connected"));
     assert!(!text.contains("seeded-token"));
     assert!(!text.contains("15551234567"));
+}
+
+#[test]
+fn status_shows_masked_number_and_counts() {
+    let now = 10 * 3_600_000;
+    let status = json!({ "accounts": [{
+        "label": "sales",
+        "status": { "state": "connected" },
+        "undecryptable": 0,
+        "phone": "919876543210",
+        "counts": {
+            "chats": 38,
+            "groups": 5,
+            "messages": 1453,
+            "received_today": 12,
+            "last_message_ms": now - 5 * 60_000
+        }
+    }]});
+    let text = render_status_at(&status, now);
+    assert!(
+        text.contains(
+            "sales: connected, +91\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}210"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("38 chats (5 groups), 1453 messages, 12 received today, last 5 min ago"),
+        "{text}"
+    );
+    assert!(!text.contains("9876543"), "{text}");
+}
+
+#[test]
+fn status_without_counts_still_renders() {
+    let status = json!({ "accounts": [{
+        "label": "work",
+        "status": { "state": "unlinked" },
+        "undecryptable": 0,
+        "phone": null
+    }]});
+    assert_eq!(render_status_at(&status, 0), "work: unlinked");
 }
 
 #[test]

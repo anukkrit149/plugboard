@@ -15,7 +15,9 @@ use tokio::sync::{broadcast, mpsc};
 use wa_domain::{AccountLabel, AccountStatus, Grant, RefuseReason, Seq};
 use wa_ipc::{AdminRequest, BridgeRequest, ErrorCode, IpcError};
 use wa_session::{PairingEvent, SessionError};
-use wa_store::{AccountRow, EventBatch, Page, Paths, StoreError, StoreHandle, SubscriptionInfo};
+use wa_store::{
+    AccountCounts, AccountRow, EventBatch, Page, Paths, StoreError, StoreHandle, SubscriptionInfo,
+};
 
 const LINK_LIMIT: usize = 3;
 const LINK_WINDOW_MS: i64 = 3_600_000;
@@ -26,6 +28,37 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(250);
 const DEFAULT_WAIT_SECS: u64 = 50;
 const DEFAULT_LIMIT: u32 = 50;
 const DOWNLOAD_RETRY_MS: u64 = 2_000;
+/// The Watch stream sends at most one round of notices per interval.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// Rechecks counts this often even when nothing signals a change.
+const WATCH_RECHECK: Duration = Duration::from_secs(30);
+const DAY_MS: i64 = 86_400_000;
+
+/// Local midnight of the day containing `now_ms`, on the daemon's machine.
+fn day_start_ms(now_ms: i64) -> i64 {
+    use chrono::{Local, NaiveTime, TimeZone};
+    Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .and_then(|now| {
+            Local
+                .from_local_datetime(&now.date_naive().and_time(NaiveTime::MIN))
+                .earliest()
+        })
+        .map_or(now_ms - now_ms.rem_euclid(DAY_MS), |midnight| {
+            midnight.timestamp_millis()
+        })
+}
+
+fn counts_json(counts: &AccountCounts) -> Value {
+    json!({
+        "chats": counts.chats,
+        "groups": counts.groups,
+        "messages": counts.messages,
+        "received_today": counts.received_today,
+        "last_message_ms": counts.last_message_ms,
+    })
+}
 
 pub(crate) fn internal() -> IpcError {
     IpcError::new(
@@ -131,6 +164,15 @@ fn account_json(row: &AccountRow) -> Result<Value, IpcError> {
         "last_connected_ms": row.last_connected_ms,
         "undecryptable": row.undecryptable,
     }))
+}
+
+/// The owner's view of an account. Agents get `account_json`, without the
+/// linked number or counts.
+fn owner_account_json(row: &AccountRow, counts: &AccountCounts) -> Result<Value, IpcError> {
+    let mut value = account_json(row)?;
+    value["phone"] = json!(row.phone);
+    value["counts"] = counts_json(counts);
+    Ok(value)
 }
 
 fn pairing_json(event: &PairingEvent) -> Value {
@@ -714,6 +756,141 @@ impl Service {
     }
 
     /// Streams pairing progress until the account links or pairing ends.
+    /// Every account with its counts. A linked number the session learned
+    /// after it connected is stored here, so it isn't missed.
+    async fn status(&self) -> Result<Value, IpcError> {
+        let rows = self
+            .store
+            .call(|s| s.list_accounts())
+            .await
+            .map_err(store_error)?;
+        let learned: Vec<(AccountLabel, String)> = rows
+            .iter()
+            .filter_map(|row| {
+                let number = self.supervisor.linked_number(&row.label)?;
+                (row.phone.as_deref() != Some(number.as_str())).then(|| (row.label.clone(), number))
+            })
+            .collect();
+        let day_start = day_start_ms(self.clock.now_ms());
+        let rows = self
+            .store
+            .call(move |s| {
+                for (label, number) in &learned {
+                    s.set_account_phone(label, number)?;
+                }
+                s.list_accounts()?
+                    .into_iter()
+                    .map(|row| {
+                        let counts = s.account_counts(&row.label, day_start)?;
+                        Ok((row, counts))
+                    })
+                    .collect::<Result<Vec<_>, StoreError>>()
+            })
+            .await
+            .map_err(store_error)?;
+        let accounts = rows
+            .iter()
+            .map(|(row, counts)| owner_account_json(row, counts))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({ "accounts": accounts }))
+    }
+
+    /// Counts for every account, keyed by label.
+    async fn all_counts(&self) -> Result<Vec<(AccountLabel, AccountCounts)>, IpcError> {
+        let day_start = day_start_ms(self.clock.now_ms());
+        self.store
+            .call(move |s| {
+                s.list_accounts()?
+                    .into_iter()
+                    .map(|row| Ok((row.label.clone(), s.account_counts(&row.label, day_start)?)))
+                    .collect()
+            })
+            .await
+            .map_err(store_error)
+    }
+
+    /// Sends status and count notices for the owner until `out` closes.
+    ///
+    /// Status notices come from `account.status_changed` events. Count notices
+    /// compare each account's counts with the last ones sent, so they also
+    /// cover history sync and own sends, which append no events. The stream
+    /// wakes on new events, on any message commit, and every
+    /// `WATCH_RECHECK` for changes nothing signals, such as expiry or midnight.
+    /// The first change is sent at once and later ones at most once per
+    /// `WATCH_INTERVAL`, so a burst of messages becomes one notice.
+    pub(crate) async fn watch(&self, out: mpsc::Sender<Value>) -> Result<Value, IpcError> {
+        let mut changes = self.router.changes();
+        let mut touches = self.router.touches();
+        changes.borrow_and_update();
+        touches.borrow_and_update();
+        let mut seen = self
+            .store
+            .call(|s| s.latest_seq())
+            .await
+            .map_err(store_error)?;
+        let mut sent: HashMap<String, AccountCounts> = self
+            .all_counts()
+            .await?
+            .into_iter()
+            .map(|(label, counts)| (label.as_str().to_owned(), counts))
+            .collect();
+        loop {
+            tokio::select! {
+                () = out.closed() => return Ok(json!({ "watching": false })),
+                changed = changes.changed() => if changed.is_err() {
+                    return Err(IpcError::new(ErrorCode::Unavailable, "the daemon is stopping"));
+                },
+                touched = touches.changed() => if touched.is_err() {
+                    return Err(IpcError::new(ErrorCode::Unavailable, "the daemon is stopping"));
+                },
+                () = tokio::time::sleep(WATCH_RECHECK) => {}
+            }
+            let after = seen;
+            let (latest, status_notices) = self
+                .store
+                .call(move |s| {
+                    let (latest, changed) = s.account_changes(after)?;
+                    let rows = s.list_accounts()?;
+                    let notices: Vec<Value> = changed
+                        .iter()
+                        .filter(|change| change.status)
+                        .filter_map(|change| {
+                            let row = rows.iter().find(|r| r.label == change.account)?;
+                            Some(json!({
+                                "kind": "account.status_changed",
+                                "account": change.account.as_str(),
+                                "status": serde_json::to_value(&row.status).unwrap_or(Value::Null),
+                            }))
+                        })
+                        .collect();
+                    Ok((latest, notices))
+                })
+                .await
+                .map_err(store_error)?;
+            seen = latest;
+            let mut notices = status_notices;
+            for (label, counts) in self.all_counts().await? {
+                if sent.get(label.as_str()) != Some(&counts) {
+                    notices.push(json!({
+                        "kind": "account.counts_changed",
+                        "account": label.as_str(),
+                        "counts": counts_json(&counts),
+                    }));
+                    sent.insert(label.as_str().to_owned(), counts);
+                }
+            }
+            for notice in notices {
+                if out.send(notice).await.is_err() {
+                    return Ok(json!({ "watching": false }));
+                }
+            }
+            tokio::select! {
+                () = out.closed() => return Ok(json!({ "watching": false })),
+                () = tokio::time::sleep(WATCH_INTERVAL) => {}
+            }
+        }
+    }
+
     pub(crate) async fn login(
         &self,
         request: AdminRequest,
@@ -857,17 +1034,8 @@ impl Service {
                     .map_err(store_error)?;
                 page_json(&page)
             }
-            AdminRequest::Status => {
-                let rows = store
-                    .call(|s| s.list_accounts())
-                    .await
-                    .map_err(store_error)?;
-                let accounts = rows
-                    .iter()
-                    .map(account_json)
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(json!({ "accounts": accounts }))
-            }
+            AdminRequest::Status => self.status().await,
+            AdminRequest::Watch => Err(internal()),
             AdminRequest::OutboxList => {
                 let items = store
                     .call(|s| s.outbox_pending())

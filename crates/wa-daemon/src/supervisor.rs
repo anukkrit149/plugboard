@@ -73,7 +73,25 @@ fn alert_text(status: &AccountStatus) -> Option<&'static str> {
     }
 }
 
+/// The digits of a phone-number JID such as `15550000000:3@s.whatsapp.net`.
+/// A LID or anything else yields `None`.
+fn number_from_jid(jid: &str) -> Option<String> {
+    let user = jid.strip_suffix("@s.whatsapp.net")?;
+    let number = user.split(':').next()?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then(|| number.to_owned())
+}
+
 impl Inner {
+    /// The number this account is linked to, once its session knows it.
+    fn linked_number(&self, label: &AccountLabel) -> Option<String> {
+        let session = {
+            let slots = self.slots.lock().expect("slots lock");
+            Arc::clone(&slots.get(label.as_str())?.session)
+        };
+        // Asking in phone-number addressing returns the phone-number JID.
+        number_from_jid(&session.own_jid("0@s.whatsapp.net")?)
+    }
+
     fn transition(&self, label: &AccountLabel, status: AccountStatus) {
         let mut slots = self.slots.lock().expect("slots lock");
         let Some(slot) = slots.get_mut(label.as_str()) else {
@@ -307,16 +325,46 @@ impl Supervisor {
     ) -> Self {
         let (status_tx, mut status_rx) = mpsc::unbounded_channel::<StatusWrite>();
         let on_event: Arc<Mutex<Option<EventCallback>>> = Arc::default();
+        let store_for_writer = store.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let inner = Arc::new_cyclic(|me: &Weak<Inner>| Inner {
+            me: me.clone(),
+            runtime,
+            factory,
+            store,
+            paths,
+            notifier,
+            clock,
+            sinks,
+            slots: Mutex::new(HashMap::new()),
+            status_tx,
+            pairing: Mutex::new(HashSet::new()),
+        });
         // One writer keeps status events in the order they happened.
-        let writer_store = store.clone();
-        let writer_clock = Arc::clone(&clock);
+        let writer_inner = Arc::downgrade(&inner);
+        let writer_store = store_for_writer;
+        let writer_clock = Arc::clone(&inner.clock);
         let writer_event = Arc::clone(&on_event);
         tokio::spawn(async move {
             while let Some((label, status, done)) = status_rx.recv().await {
                 let now = writer_clock.now_ms();
+                // Writes queued while the supervisor shuts down are still
+                // stored; only the number lookup needs it alive.
+                let phone = if matches!(status, AccountStatus::Connected) {
+                    writer_inner
+                        .upgrade()
+                        .and_then(|inner| inner.linked_number(&label))
+                } else {
+                    None
+                };
                 let account: AccountLabel = label;
                 let result = writer_store
-                    .call(move |s| s.set_account_status(&account, &status, now))
+                    .call(move |s| {
+                        if let Some(phone) = phone {
+                            s.set_account_phone(&account, &phone)?;
+                        }
+                        s.set_account_status(&account, &status, now)
+                    })
                     .await;
                 match result {
                     Ok(seq) => {
@@ -332,23 +380,7 @@ impl Supervisor {
                 }
             }
         });
-        let runtime = tokio::runtime::Handle::current();
-        Self {
-            inner: Arc::new_cyclic(|me: &Weak<Inner>| Inner {
-                me: me.clone(),
-                runtime,
-                factory,
-                store,
-                paths,
-                notifier,
-                clock,
-                sinks,
-                slots: Mutex::new(HashMap::new()),
-                status_tx,
-                pairing: Mutex::new(HashSet::new()),
-            }),
-            on_event,
-        }
+        Self { inner, on_event }
     }
 
     /// Called with the seq of each recorded status event, to wake subscribers.
@@ -544,6 +576,11 @@ impl Supervisor {
         self.stop(label).await;
         self.release_pairing(label);
         self.set_status_quietly(label, prior).await;
+    }
+
+    /// The number this account's session is linked to, if it knows it.
+    pub fn linked_number(&self, label: &AccountLabel) -> Option<String> {
+        self.inner.linked_number(label)
     }
 
     pub fn session(&self, label: &AccountLabel) -> Option<Arc<dyn WhatsAppSession>> {

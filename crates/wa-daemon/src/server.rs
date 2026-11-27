@@ -64,6 +64,50 @@ async fn stream_login(
     send(stream, id, finish(result)).await
 }
 
+/// Streams Watch notices until the client hangs up or the daemon stops. The
+/// client sends nothing more on this connection, so any readable byte or EOF
+/// ends the stream.
+async fn stream_watch(
+    stream: &mut UnixStream,
+    service: &Arc<Service>,
+    id: u64,
+) -> Result<(), FrameError> {
+    let (tx, mut rx) = mpsc::channel(16);
+    let worker = Arc::clone(service);
+    let task = tokio::spawn(async move { worker.watch(tx).await });
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => {
+                    if let Err(e) = send(stream, id, ResponseBody::Event(event)).await {
+                        drop(rx);
+                        let _ = task.await;
+                        return Err(e);
+                    }
+                }
+                None => break,
+            },
+            ready = stream.readable() => {
+                let mut probe = [0u8; 1];
+                let gone = match ready {
+                    Ok(()) => !matches!(
+                        stream.try_read(&mut probe),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    ),
+                    Err(_) => true,
+                };
+                if gone {
+                    drop(rx);
+                    let _ = task.await;
+                    return Err(FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+            }
+        }
+    }
+    let result = task.await.unwrap_or_else(|_| Err(internal()));
+    send(stream, id, finish(result)).await
+}
+
 pub(crate) async fn handle_connection(mut stream: UnixStream, service: Arc<Service>, uid: u32) {
     // Only this macOS user may talk to the daemon.
     match stream.peer_cred() {
@@ -95,6 +139,9 @@ pub(crate) async fn handle_connection(mut stream: UnixStream, service: Arc<Servi
             }
             (Role::Cli, RequestBody::Admin(request @ AdminRequest::Login { .. })) => {
                 stream_login(&mut stream, &service, id, request).await
+            }
+            (Role::Cli, RequestBody::Admin(AdminRequest::Watch)) => {
+                stream_watch(&mut stream, &service, id).await
             }
             (Role::Cli, RequestBody::Admin(request)) => {
                 let result = service.handle_admin(request).await;
