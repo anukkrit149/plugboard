@@ -24,7 +24,7 @@ pub use migrate::claude_config_path;
 pub use outbox::{allowlist_removed_message, allowlist_warning, render_chats, render_outbox};
 pub use status::{mask_phone, render_status, render_status_at, sanitize};
 
-use crate::bridge::{serve_channel_stdio, serve_stdio};
+use crate::bridge::{serve_channel_stdio, serve_http, serve_stdio};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use connect::GRANT_ENV;
@@ -54,6 +54,11 @@ enum Command {
         /// Serve a Claude Code channel doorbell for this subscription.
         #[arg(long)]
         channel: Option<String>,
+        /// Serve MCP over HTTP on this loopback address, such as
+        /// 127.0.0.1:8765, for a client that reaches it through a tunnel.
+        /// Needs the grant token in WA_MCP_GRANT.
+        #[arg(long, value_name = "ADDR", conflicts_with = "channel")]
+        http: Option<std::net::SocketAddr>,
     },
     /// Install the binary and background daemon.
     Install,
@@ -298,12 +303,21 @@ pub async fn run() -> anyhow::Result<()> {
     let runner = SystemRunner;
     match cli.command {
         Command::Daemon => run_daemon_command(Paths::resolve()?).await,
-        Command::Serve { channel } => {
+        Command::Serve { channel, http } => {
             let paths = Paths::resolve()?;
             let grant = std::env::var(GRANT_ENV).ok().filter(|t| !t.is_empty());
-            match channel {
-                Some(name) => serve_channel_stdio(paths.socket, grant, name).await,
-                None => serve_stdio(paths.socket, grant).await,
+            match (channel, http) {
+                (Some(name), _) => serve_channel_stdio(paths.socket, grant, name).await,
+                (None, Some(addr)) => {
+                    let token = grant.with_context(|| {
+                        format!(
+                            "set {GRANT_ENV} to the token from \
+                             `plugboard connect --accounts <labels> --print`"
+                        )
+                    })?;
+                    serve_http(addr, paths.socket, token).await
+                }
+                (None, None) => serve_stdio(paths.socket, grant).await,
             }
         }
         Command::Install => {

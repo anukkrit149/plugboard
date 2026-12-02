@@ -5,12 +5,14 @@
 use super::connect::{CHANNEL_SERVER, MAIN_SERVER};
 use super::migrate;
 use anyhow::{Context, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 use wa_store::{Paths, Store};
 
 pub const AGENT_LABEL: &str = "local.plugboard.daemon";
@@ -28,6 +30,16 @@ pub struct RunOutput {
 /// Runs external commands, so tests never touch launchd or Claude config.
 pub trait Runner {
     fn run(&self, program: &str, args: &[String], cwd: Option<&Path>) -> io::Result<RunOutput>;
+
+    /// Waits between checks of something external, such as launchd.
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    /// True if a daemon accepts connections on `socket`.
+    fn daemon_answers(&self, socket: &Path) -> bool {
+        UnixStream::connect(socket).is_ok()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -56,6 +68,11 @@ impl Runner for SystemRunner {
 pub struct RecordingRunner {
     calls: Mutex<Vec<Vec<String>>>,
     loaded: Mutex<HashSet<String>>,
+    /// Services that stay loaded for this many `print` calls after `bootout`.
+    slow_stops: Mutex<HashMap<String, usize>>,
+    /// How many socket checks fail before the daemon answers.
+    slow_start: Mutex<usize>,
+    connect_checks: Mutex<usize>,
     failing: Mutex<Vec<String>>,
     missing: Mutex<Vec<String>>,
 }
@@ -75,6 +92,26 @@ impl RecordingRunner {
 
     pub fn is_loaded(&self, service: &str) -> bool {
         self.loaded.lock().expect("loaded lock").contains(service)
+    }
+
+    /// Makes `service` still report loaded for `prints` checks after its
+    /// `bootout`, the way launchd takes a moment to stop a running daemon.
+    pub fn stop_slowly(&self, service: &str, prints: usize) {
+        self.slow_stops
+            .lock()
+            .expect("slow stops lock")
+            .insert(service.to_owned(), prints);
+    }
+
+    /// Makes the daemon refuse this many socket checks before it answers, the
+    /// way it does while startup work runs. `usize::MAX` means never.
+    pub fn start_slowly(&self, checks: usize) {
+        *self.slow_start.lock().expect("slow start lock") = checks;
+    }
+
+    /// How many times something checked whether the daemon answers.
+    pub fn connect_checks(&self) -> usize {
+        *self.connect_checks.lock().expect("connect checks lock")
     }
 
     /// Makes every later run of `program` fail as if it wasn't installed.
@@ -114,7 +151,17 @@ impl Runner for RecordingRunner {
         if program == "launchctl" && success {
             let mut loaded = self.loaded.lock().expect("loaded lock");
             match (args.first().map(String::as_str), args.get(1), args.get(2)) {
-                (Some("print"), Some(service), _) => success = loaded.contains(service),
+                (Some("print"), Some(service), _) => {
+                    let mut slow = self.slow_stops.lock().expect("slow stops lock");
+                    if let Some(left) = slow.get_mut(service).filter(|_| !loaded.contains(service))
+                    {
+                        // Booted out but not finished stopping yet.
+                        success = *left > 0;
+                        *left = left.saturating_sub(1);
+                    } else {
+                        success = loaded.contains(service);
+                    }
+                }
                 (Some("bootstrap"), Some(domain), Some(plist)) => {
                     let label = Path::new(plist)
                         .file_stem()
@@ -132,6 +179,20 @@ impl Runner for RecordingRunner {
             success,
             stdout: String::new(),
         })
+    }
+
+    fn pause(&self, _duration: Duration) {}
+
+    fn daemon_answers(&self, _socket: &Path) -> bool {
+        *self.connect_checks.lock().expect("connect checks lock") += 1;
+        let mut left = self.slow_start.lock().expect("slow start lock");
+        if *left == 0 {
+            return true;
+        }
+        if *left != usize::MAX {
+            *left -= 1;
+        }
+        false
     }
 }
 
@@ -235,6 +296,36 @@ pub(super) fn service_loaded(runner: &dyn Runner, service: &str) -> bool {
         .is_ok_and(|output| output.success)
 }
 
+/// launchd keeps a booted-out service loaded until its process exits, so this
+/// checks again for up to five seconds. True once it is gone.
+pub(super) fn wait_until_unloaded(runner: &dyn Runner, service: &str) -> bool {
+    const CHECKS: u32 = 50;
+    for _ in 0..CHECKS {
+        if !service_loaded(runner, service) {
+            return true;
+        }
+        runner.pause(Duration::from_millis(100));
+    }
+    !service_loaded(runner, service)
+}
+
+/// A started daemon accepts connections only after its startup work, such as
+/// excluding the data folder from Time Machine, which can take half a minute.
+/// Checks for up to a minute. True once it answers.
+fn wait_until_answering(runner: &dyn Runner, socket: &Path) -> bool {
+    const CHECKS: u32 = 600;
+    for check in 0..CHECKS {
+        if runner.daemon_answers(socket) {
+            return true;
+        }
+        if check == 0 {
+            eprintln!("Waiting for the daemon to start...");
+        }
+        runner.pause(Duration::from_millis(100));
+    }
+    false
+}
+
 fn is_loaded(runner: &dyn Runner, env: &InstallEnv) -> bool {
     service_loaded(runner, &env.service())
 }
@@ -292,14 +383,22 @@ pub fn install_with(
     if !started.success {
         bail!("launchd could not start the daemon");
     }
+    let ready = wait_until_answering(runner, &env.paths.socket);
     let mut lines = vec![format!("Installed {}", env.binary().display())];
     if first_install {
         lines.push(String::new());
         lines.extend(KNOWN_LIMITS.iter().map(|line| (*line).to_owned()));
         lines.push(String::new());
     }
+    if !ready {
+        lines.push(
+            "The daemon has not answered yet. It may still be starting, so check it \
+             with `plugboard status` in a minute."
+                .to_owned(),
+        );
+    }
     // Last, so the next steps end the output.
-    lines.extend(takeover.finish(runner, env, claude_config)?);
+    lines.extend(takeover.finish(runner, env, claude_config, ready)?);
     Ok(lines)
 }
 

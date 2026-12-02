@@ -4,7 +4,7 @@
 
 **Status: preview (v0.1.0).** Tested end to end on one real number. Version 1.0 waits on a run with four numbers linked together and a 72-hour soak.
 
-Plugboard (the command is `plugboard`) links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself.
+Plugboard (the command is `plugboard`) links a WhatsApp number to your Mac as a linked device and lets coding agents such as Claude Code read and answer its chats over MCP. A small background daemon keeps the connection open, stores messages locally, and enforces who can see what: each project gets access only to the accounts you grant it, sends wait for your approval unless you allowlisted the chat, and every approval or policy change needs Touch ID or your macOS password. Nothing leaves your Mac except the WhatsApp connection itself, unless you choose to serve a hosted agent [over HTTPS](#hosted-agents-over-https).
 
 > [!WARNING]
 > **Plugboard is an unofficial client.** It is not affiliated with, endorsed by, or supported by WhatsApp or Meta. It speaks the WhatsApp Web protocol through the open-source [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library, which WhatsApp's terms of service do not allow. **WhatsApp can ban any number used with it, temporarily or permanently.** Use a spare number you can afford to lose, not your personal or main business number. You are responsible for how you use it.
@@ -153,6 +153,37 @@ This asks for Touch ID, creates a grant for this folder and those accounts, and 
 - `plugboard disconnect` revokes the grant immediately and removes the registration.
 - A project has one grant at a time. To change its accounts or send access, run `plugboard disconnect`, then `connect` again.
 - For another MCP client, `plugboard connect --accounts work --print` prints a stdio config with the token in it. **Don't commit it.**
+- For a hosted agent that can't start a command on your Mac, see [Hosted agents over HTTPS](#hosted-agents-over-https).
+
+### Hosted agents over HTTPS
+
+Some agents, such as a chat bot that runs its tools in the cloud, can only reach an MCP server by URL. `plugboard serve --http` serves the same tools over streamable HTTP on a loopback address, and a tunnel such as ngrok gives it an HTTPS URL.
+
+> [!WARNING]
+> This sends your WhatsApp data off your Mac. Whatever the agent reads goes to its provider, and the token is stored in your account there. While the tunnel runs, the URL is reachable from anywhere, and the token is the only thing that stops a stranger. Use a read-only grant and stop the server when you don't need it.
+
+1. Give the agent its own grant from a folder of its own, so you can revoke it alone. Leave out `--allow-send`:
+
+   ```bash
+   mkdir -p ~/.plugboard-grants/my-agent && cd ~/.plugboard-grants/my-agent
+   plugboard connect --accounts work --print
+   ```
+
+2. Start the server with the token from that output. A leading space keeps the line out of zsh history when `HIST_IGNORE_SPACE` is set:
+
+   ```bash
+    WA_MCP_GRANT=<token> plugboard serve --http 127.0.0.1:8765
+   ```
+
+3. In another terminal, start the tunnel. `--host-header=rewrite` is required: the server refuses any `Host` that isn't a loopback name, which also blocks DNS rebinding. `--inspect=false` stops ngrok from recording requests, token included, in its local inspector:
+
+   ```bash
+   ngrok http 127.0.0.1:8765 --host-header=rewrite --inspect=false
+   ```
+
+4. In the agent, add a remote MCP server with the URL `https://<your-ngrok-domain>/mcp` and the header `Authorization: Bearer <token>`.
+
+Every request without the right token gets `401`. The daemon checks the token again on each tool call, so `plugboard disconnect` in the grant's folder cuts the agent off at once, even while the server runs. Ctrl-C stops the server; stopping ngrok takes the URL down.
 
 ### Claude Code deny rules
 
