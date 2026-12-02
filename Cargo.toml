@@ -20,7 +20,7 @@ homepage = "https://github.com/anukkrit149/plugboard"
 
 [workspace.dependencies]
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c" }
-rmcp = { version = "=3.11.0", features = ["server", "macros", "schemars", "transport-io"] }
+rmcp = { version = "=3.11.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "process", "fs"] }
 serde = { version = "1", features = ["derive"] }

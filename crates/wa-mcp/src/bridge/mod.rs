@@ -1,9 +1,12 @@
-//! A thin stdio MCP server. All state and policy live in the daemon.
+//! A thin MCP server over stdio, or over HTTP for clients that can't start a
+//! local command. All state and policy live in the daemon.
 
 mod channel;
+mod http;
 mod tools;
 
 pub use channel::{doorbell, serve_channel_on, serve_channel_stdio};
+pub use http::{HTTP_PATH, serve_http, serve_http_on};
 
 use rmcp::transport::IntoTransport;
 use rmcp::{RoleServer, ServiceExt};
