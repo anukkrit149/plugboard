@@ -72,6 +72,32 @@ fn install_is_idempotent_and_registers_no_mcp_server() {
 }
 
 #[test]
+fn install_waits_until_a_slow_daemon_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let runner = RecordingRunner::default();
+    runner.start_slowly(3);
+
+    let text = install(&runner, &e).unwrap().join("\n");
+
+    assert_eq!(runner.connect_checks(), 4);
+    assert!(text.contains("The daemon is running"), "{text}");
+}
+
+#[test]
+fn install_says_so_when_the_daemon_never_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(&dir);
+    let runner = RecordingRunner::default();
+    runner.start_slowly(usize::MAX);
+
+    let text = install(&runner, &e).unwrap().join("\n");
+
+    assert!(!text.contains("The daemon is running"), "{text}");
+    assert!(text.contains("plugboard status"), "{text}");
+}
+
+#[test]
 fn first_install_states_the_known_limits() {
     let dir = tempfile::tempdir().unwrap();
     let e = env(&dir);

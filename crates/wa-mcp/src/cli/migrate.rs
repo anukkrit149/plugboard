@@ -87,12 +87,14 @@ impl Takeover {
     }
 
     /// Runs after the new agent started: fixes registrations, removes the old
-    /// binary, and says what changed.
+    /// binary, and says what changed. `daemon_ready` is whether the new daemon
+    /// answered, so the output never claims it runs before it does.
     pub(super) fn finish(
         self,
         runner: &dyn Runner,
         env: &InstallEnv,
         claude_config: &Path,
+        daemon_ready: bool,
     ) -> anyhow::Result<Vec<String>> {
         let mut lines = Vec::new();
         if self.found_legacy {
@@ -163,8 +165,13 @@ impl Takeover {
             );
             lines.push(connect_warning(&env.paths));
         } else if lines.is_empty() {
+            let access = if daemon_ready {
+                "The daemon is running. No project has access yet."
+            } else {
+                "No project has access yet."
+            };
             lines.extend([
-                "The daemon is running. No project has access yet.".to_owned(),
+                access.to_owned(),
                 "Next: `plugboard account add <label>`, `plugboard login <label>`, then run \
                  `plugboard connect --accounts <label>` inside a project."
                     .to_owned(),
