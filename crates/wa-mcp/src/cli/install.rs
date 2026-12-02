@@ -5,12 +5,13 @@
 use super::connect::{CHANNEL_SERVER, MAIN_SERVER};
 use super::migrate;
 use anyhow::{Context, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 use wa_store::{Paths, Store};
 
 pub const AGENT_LABEL: &str = "local.plugboard.daemon";
@@ -28,6 +29,11 @@ pub struct RunOutput {
 /// Runs external commands, so tests never touch launchd or Claude config.
 pub trait Runner {
     fn run(&self, program: &str, args: &[String], cwd: Option<&Path>) -> io::Result<RunOutput>;
+
+    /// Waits between checks of something external, such as launchd.
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -56,6 +62,8 @@ impl Runner for SystemRunner {
 pub struct RecordingRunner {
     calls: Mutex<Vec<Vec<String>>>,
     loaded: Mutex<HashSet<String>>,
+    /// Services that stay loaded for this many `print` calls after `bootout`.
+    slow_stops: Mutex<HashMap<String, usize>>,
     failing: Mutex<Vec<String>>,
     missing: Mutex<Vec<String>>,
 }
@@ -75,6 +83,15 @@ impl RecordingRunner {
 
     pub fn is_loaded(&self, service: &str) -> bool {
         self.loaded.lock().expect("loaded lock").contains(service)
+    }
+
+    /// Makes `service` still report loaded for `prints` checks after its
+    /// `bootout`, the way launchd takes a moment to stop a running daemon.
+    pub fn stop_slowly(&self, service: &str, prints: usize) {
+        self.slow_stops
+            .lock()
+            .expect("slow stops lock")
+            .insert(service.to_owned(), prints);
     }
 
     /// Makes every later run of `program` fail as if it wasn't installed.
@@ -114,7 +131,17 @@ impl Runner for RecordingRunner {
         if program == "launchctl" && success {
             let mut loaded = self.loaded.lock().expect("loaded lock");
             match (args.first().map(String::as_str), args.get(1), args.get(2)) {
-                (Some("print"), Some(service), _) => success = loaded.contains(service),
+                (Some("print"), Some(service), _) => {
+                    let mut slow = self.slow_stops.lock().expect("slow stops lock");
+                    if let Some(left) = slow.get_mut(service).filter(|_| !loaded.contains(service))
+                    {
+                        // Booted out but not finished stopping yet.
+                        success = *left > 0;
+                        *left = left.saturating_sub(1);
+                    } else {
+                        success = loaded.contains(service);
+                    }
+                }
                 (Some("bootstrap"), Some(domain), Some(plist)) => {
                     let label = Path::new(plist)
                         .file_stem()
@@ -133,6 +160,8 @@ impl Runner for RecordingRunner {
             stdout: String::new(),
         })
     }
+
+    fn pause(&self, _duration: Duration) {}
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +262,19 @@ pub(super) fn service_loaded(runner: &dyn Runner, service: &str) -> bool {
     runner
         .run("launchctl", &["print".to_owned(), service.to_owned()], None)
         .is_ok_and(|output| output.success)
+}
+
+/// launchd keeps a booted-out service loaded until its process exits, so this
+/// checks again for up to five seconds. True once it is gone.
+pub(super) fn wait_until_unloaded(runner: &dyn Runner, service: &str) -> bool {
+    const CHECKS: u32 = 50;
+    for _ in 0..CHECKS {
+        if !service_loaded(runner, service) {
+            return true;
+        }
+        runner.pause(Duration::from_millis(100));
+    }
+    !service_loaded(runner, service)
 }
 
 fn is_loaded(runner: &dyn Runner, env: &InstallEnv) -> bool {

@@ -5,7 +5,9 @@
 //! first, so an interrupted install can simply be run again.
 
 use super::connect::{CHANNEL_SERVER, MAIN_SERVER, connect_warning};
-use super::install::{InstallEnv, LEGACY_AGENT_LABEL, Runner, remove_if_present, service_loaded};
+use super::install::{
+    InstallEnv, LEGACY_AGENT_LABEL, Runner, remove_if_present, service_loaded, wait_until_unloaded,
+};
 use anyhow::{Context, bail};
 use serde_json::Value;
 use std::io;
@@ -54,7 +56,7 @@ impl Takeover {
                 None,
             )?;
             // Its database and socket are about to move.
-            if service_loaded(runner, &old_service) {
+            if !wait_until_unloaded(runner, &old_service) {
                 bail!(
                     "the old wa-mcp daemon is still running. Stop it with \
                      `launchctl bootout {old_service}`, then run `plugboard install` again"

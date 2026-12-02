@@ -402,6 +402,27 @@ fn an_empty_new_layout_is_replaced_by_the_old_data() {
 }
 
 #[test]
+fn install_waits_for_an_old_daemon_that_takes_a_moment_to_stop() {
+    let old = old_install();
+    let env = &old.env;
+    let runner = RecordingRunner::default();
+    let old_service = env.service_for(LEGACY_AGENT_LABEL);
+    runner.set_loaded(&old_service);
+    runner.stop_slowly(&old_service, 3);
+
+    install_with(&runner, env, &old.config).unwrap();
+
+    assert!(!runner.is_loaded(&old_service));
+    assert!(runner.is_loaded(&env.service_for(AGENT_LABEL)));
+    assert!(
+        !env.home
+            .join("Library/Application Support/wa-mcp.noindex")
+            .exists()
+    );
+    assert!(env.paths.app_db.exists());
+}
+
+#[test]
 fn an_old_daemon_that_will_not_stop_is_left_alone() {
     let old = old_install();
     let runner = RecordingRunner::default();
